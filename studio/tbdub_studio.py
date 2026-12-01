@@ -703,13 +703,91 @@ def annotate_target(pid,t,video):
             analysis_state.update(done=i+1,total=len(t['scenes']))
     finally:cap.release()
     return t
+def face_iou(a,b):
+    x,y,r,s=a;u,v,p,q=b
+    overlap=max(0,min(r,p)-max(x,u))*max(0,min(s,q)-max(y,v))
+    return overlap/max(1e-9,(r-x)*(s-y)+(p-u)*(q-v)-overlap)
+
+def track_motion(previous,current,box):
+    """Forward/backward checked sparse optical flow, with conservative affine fit."""
+    import cv2,numpy as np
+    h,w=previous.shape[:2];x,y,r,s=np.asarray(box)*[w,h,w,h]
+    mask=np.zeros((h,w),np.uint8)
+    mask[max(0,int(y)):min(h,int(s)),max(0,int(x)):min(w,int(r))]=255
+    pts=cv2.goodFeaturesToTrack(previous,80,.015,4,mask=mask)
+    if pts is None or len(pts)<6:return None
+    opts=dict(winSize=(21,21),maxLevel=3,criteria=(cv2.TERM_CRITERIA_EPS|cv2.TERM_CRITERIA_COUNT,30,.01))
+    nxt,ok,_=cv2.calcOpticalFlowPyrLK(previous,current,pts,None,**opts)
+    if nxt is None or ok is None:return None
+    back,ok2,_=cv2.calcOpticalFlowPyrLK(current,previous,nxt,None,**opts)
+    if back is None or ok2 is None:return None
+    good=(ok.ravel()>0)&(ok2.ravel()>0)&(np.linalg.norm((back-pts).reshape(-1,2),axis=1)<1.5)
+    if good.sum()<6 or good.mean()<.45:return None
+    matrix,inliers=cv2.estimateAffinePartial2D(pts.reshape(-1,2)[good],nxt.reshape(-1,2)[good],method=cv2.RANSAC,ransacReprojThreshold=2.5)
+    if matrix is None or inliers is None or inliers.mean()<.6:return None
+    scale=float(np.hypot(matrix[0,0],matrix[1,0]))
+    if not .85<=scale<=1.18:return None
+    center=np.array([(x+r)/2,(y+s)/2,1.]);cx,cy=matrix@center
+    bw=(r-x)*scale;bh=(s-y)*scale
+    out=np.array([cx-bw/2,cy-bh/2,cx+bw/2,cy+bh/2])/[w,h,w,h]
+    if min(out)<0 or max(out)>1:return None
+    if face_iou(box,out)<.2:return None
+    return out.tolist()
+
+def build_target_track(grays,detections,refs,anchor_hint=None,max_gap=8):
+    """Identity anchors plus bounded bidirectional flow. Never propagate indefinitely."""
+    import numpy as np
+    n=len(grays);track=[None]*n;kind=['unresolved']*n
+    anchors=[]
+    for i,faces in enumerate(detections):
+        face,label,score=pick_match(faces,refs)
+        if face is not None:anchors.append((i,face['box'],float(score)))
+    if not anchors:return track,kind
+    # Prefer the user-selected thumbnail's temporal neighborhood, then strongest match.
+    seed=min(anchors,key=lambda z:(abs(z[0]-anchor_hint),-z[2])) if anchor_hint is not None else max(anchors,key=lambda z:z[2])
+    si,sb,_=seed
+    track[si]=sb;kind[si]='identity'
+    for direction in (1,-1):
+        previous=si;last_anchor=si
+        for i in range(si+direction,n if direction>0 else -1,direction):
+            if cancel.is_set():raise InterruptedError('Cancelled')
+            face,label,score=pick_match(detections[i],refs)
+            prediction=track_motion(grays[previous],grays[i],track[previous]) if track[previous] is not None and abs(i-previous)==1 else None
+            if face is not None:
+                # After short occlusion, strong identity can independently reacquire.
+                # A disagreement with local motion is not allowed to paint a different face.
+                if prediction is None or face_iou(prediction,face['box'])>=.15:
+                    track[i]=face['box'];kind[i]='identity';last_anchor=i
+            elif prediction is not None and abs(i-last_anchor)<=max_gap:
+                # Never flow through a competing detected face.
+                if not any(face_iou(prediction,z['box'])>.25 for z in detections[i]):
+                    track[i]=prediction;kind[i]='flow'
+            previous=i
+    # Fill short gaps only when both sides agree geometrically and no other detected
+    # face occupies the interpolated region. Do not extrapolate long missing ranges.
+    i=0
+    while i<n:
+        if track[i] is not None:i+=1;continue
+        start=i
+        while i<n and track[i] is None:i+=1
+        end=i
+        if start==0 or end==n or end-start>max_gap:continue
+        left,right=np.asarray(track[start-1]),np.asarray(track[end])
+        if face_iou(left,right)<.25:continue
+        candidates=[]
+        for k in range(start,end):
+            f=(k-start+1)/(end-start+1);b=((1-f)*left+f*right).tolist()
+            if any(face_iou(b,z['box'])>.2 for z in detections[k]):break
+            candidates.append(b)
+        if len(candidates)==end-start:
+            for k,b in enumerate(candidates,start):track[k]=b;kind[k]='interpolated'
+    return track,kind
+
 def make_target_crop(pid,sid,source,d):
-    # Re-detect the chosen reference in EVERY inference frame. No interpolation
-    # across identity gaps, and never fall back to the largest/most confident face.
     import cv2,numpy as np
     target=read_target(pid)
     if not sid:
-        if target:raise ValueError('Target configured: choose an annotated timeline scene')
+        if target:raise ValueError('Target configured: choose a timeline scene')
         return source,None
     t=read_timeline(pid);scene=next((x for x in t['scenes'] if x['id']==sid),None)
     if not scene:raise ValueError('Choose an existing timeline scene')
@@ -717,71 +795,118 @@ def make_target_crop(pid,sid,source,d):
     if not manual and not target:return source,None
     detector,recognizer=face_models()
     refs=target['refs'] if target else []
+    anchor_frame=manual['frame'] if manual else scene.get('face_preview',{}).get('frame')
     if manual:
         pm=read_project(pid);original=restore_asset(pid,pm['assets']['video'])
         reference_cap=cv2.VideoCapture(str(original))
         try:im=read_frame(reference_cap,manual['frame'])
         finally:reference_cap.release()
         detected=detect_faces(im,detector,recognizer)
-        def iou(box,other):
-            x1,y1,x2,y2=box;a,b,c,d=other
-            intersection=max(0,min(x2,c)-max(x1,a))*max(0,min(y2,d)-max(y1,b))
-            return intersection/max(1e-9,(x2-x1)*(y2-y1)+(c-a)*(d-b)-intersection)
-        matches=sorted(((iou(manual['box'],z['box']),i,z) for i,z in enumerate(detected)),key=lambda z:z[0],reverse=True)
+        matches=sorted(((face_iou(manual['box'],z['box']),i,z) for i,z in enumerate(detected)),key=lambda z:z[0],reverse=True)
         if matches and matches[0][0]>=.25 and (len(matches)==1 or matches[0][0]-matches[1][0]>=.1):
             refs=[matches[0][2]['feature']]
         else:
-            # Retry detection on the user-drawn region, with surrounding context.
             h,w=im.shape[:2];x1,y1,x2,y2=np.array(manual['box'])*[w,h,w,h]
             dx=(x2-x1)*.35;dy=(y2-y1)*.35
-            crop=im[max(0,int(y1-dy)):min(h,int(y2+dy)),max(0,int(x1-dx)):min(w,int(x2+dx))]
-            found=detect_faces(crop,detector,recognizer) if crop.size else []
-            if len(found)!=1:raise ValueError('Cannot establish a reliable reference from the drawn face; use a clearer shot')
+            region=im[max(0,int(y1-dy)):min(h,int(y2+dy)),max(0,int(x1-dx)):min(w,int(x2+dx))]
+            found=detect_faces(region,detector,recognizer) if region.size else []
+            if len(found)!=1:raise ValueError('Cannot establish a reference from the drawn face; select a clearer thumbnail')
             refs=[found[0]['feature']]
-    cap=cv2.VideoCapture(str(source));boxes=[];faces=[]
-    crop=d/'target-crop.mp4';writer=None
+    # Keep only downscaled grayscale motion frames and face detections in RAM.
+    # Decode the original aligned sample again for crop generation.
+    cap=cv2.VideoCapture(str(source));grays=[];detections=[];h=w=None
+    state['stage']='Finding face anchors across the shot'
     try:
         while True:
             if cancel.is_set():raise InterruptedError('Cancelled')
             ok,im=cap.read()
             if not ok:break
-            found=detect_faces(im,detector,recognizer);face,label,score=pick_match(found,refs)
-            if not face:raise ValueError(f'Target not confidently matched at inference frame {len(boxes)}; split or choose a clearer shot')
-            h,w=im.shape[:2];x1,y1,x2,y2=np.array(face['box'])*[w,h,w,h]
-            side=max(x2-x1,y2-y1)*1.65;cx=(x1+x2)/2;cy=(y1+y2)/2
-            side=min(side,w,h);x=int(max(0,min(w-side,cx-side/2)));y=int(max(0,min(h-side,cy-side/2)));size=max(2,int(side))
-            # Refuse overlapping non-target faces rather than modifying another person.
-            for other in found:
-                if other is face:continue
-                ox1,oy1,ox2,oy2=np.array(other['box'])*[w,h,w,h]
-                if max(x,ox1)<min(x+size,ox2) and max(y,oy1)<min(y+size,oy2):raise ValueError('Another face overlaps target crop; split or skip this shot')
-            if writer is None:
-                writer=cv2.VideoWriter(str(crop),cv2.VideoWriter_fourcc(*'mp4v'),25,(512,512))
-                if not writer.isOpened():raise RuntimeError('Cannot open target crop writer')
-            writer.write(cv2.resize(im[y:y+size,x:x+size],(512,512)))
-            boxes.append([x,y,size]);faces.append(face['box'])
+            h,w=im.shape[:2];scale=min(1.,640/max(h,w))
+            gray=cv2.cvtColor(im,cv2.COLOR_BGR2GRAY)
+            grays.append(cv2.resize(gray,(max(1,round(w*scale)),max(1,round(h*scale)))) if scale<1 else gray)
+            detections.append(detect_faces(im,detector,recognizer))
+            if len(grays)%25==0:log(f'Face analysis: {len(grays)} frames')
+    finally:cap.release()
+    if not grays:raise ValueError('No decodable target frames')
+    fps=t['video']['fps_num']/t['video']['fps_den']
+    hint=round((anchor_frame-scene['start_frame'])*25/fps) if anchor_frame is not None else None
+    state['stage']='Tracking face forward and backward'
+    track,kind=build_target_track(grays,detections,refs,hint)
+    del grays
+    # Convert normalized face positions to square crop geometry. Unresolved or
+    # overlapping faces stay original. Smooth only contiguous accepted frames.
+    boxes=[];last=None
+    for i,b in enumerate(track):
+        if b is None:boxes.append(None);last=None;continue
+        smooth=np.asarray(b) if last is None else .75*np.asarray(b)+.25*last
+        x1,y1,x2,y2=smooth*[w,h,w,h]
+        side=min(max(x2-x1,y2-y1)*1.65,w,h);size=max(2,int(side))
+        x=int(max(0,min(w-size,(x1+x2-size)/2)));y=int(max(0,min(h-size,(y1+y2-size)/2)))
+        blocked=False
+        for other in detections[i]:
+            # Only a strong reference match at the expected position is the target.
+            similarity=max(float(np.dot(other['feature'],ref)) for ref in refs)
+            if similarity>=.50 and face_iou(b,other['box'])>=.35:continue
+            ox1,oy1,ox2,oy2=np.asarray(other['box'])*[w,h,w,h]
+            if max(x,ox1)<min(x+size,ox2) and max(y,oy1)<min(y+size,oy2):blocked=True;break
+        if blocked:
+            boxes.append(None);kind[i]='overlap';last=None
+        else:boxes.append([x,y,size]);last=smooth
+    good=[i for i,b in enumerate(boxes) if b is not None]
+    counts={k:kind.count(k) for k in set(kind)}
+    log(f'Target tracking: {len(good)}/{len(boxes)} editable frames; {counts}; {len(boxes)-len(good)} kept original')
+    if not good:raise ValueError('No reliable non-overlapping target frames found in this shot')
+    # Preserve full input length. For unresolved intervals feed nearest valid
+    # face crop as a neutral placeholder; NEVER composite those generated frames.
+    crop=d/'target-crop.mp4';cap=cv2.VideoCapture(str(source));writer=None
+    valid_crops={}
+    try:
+        for i in good:
+            if cancel.is_set():raise InterruptedError('Cancelled')
+            # Only boundary crops are needed for filling gaps; cache at most 2 per gap.
+            if (i>0 and boxes[i-1] is None) or (i+1<len(boxes) and boxes[i+1] is None):
+                im=read_frame(cap,i);x,y,size=boxes[i];valid_crops[i]=cv2.resize(im[y:y+size,x:x+size],(512,512))
+        cap.set(cv2.CAP_PROP_POS_FRAMES,0)
+        writer=cv2.VideoWriter(str(crop),cv2.VideoWriter_fourcc(*'mp4v'),25,(512,512))
+        if not writer.isOpened():raise RuntimeError('Cannot open target crop writer')
+        import bisect
+        for i,b in enumerate(boxes):
+            if cancel.is_set():raise InterruptedError('Cancelled')
+            ok,im=cap.read()
+            if not ok:raise ValueError('Target crop frame count mismatch')
+            if b is None:
+                pos=bisect.bisect_left(good,i);near=min(good[max(0,pos-1):min(len(good),pos+1)],key=lambda k:abs(k-i))
+                patch=valid_crops[near]
+            else:
+                x,y,size=b;patch=cv2.resize(im[y:y+size,x:x+size],(512,512))
+            writer.write(patch)
     finally:
         cap.release()
         if writer:writer.release()
-    if not boxes:raise ValueError('No target crop frames')
-    atomic_json(d/'target-track.json',{'target_id':target['id'] if target else None,'manual_face':manual,'boxes':boxes,'faces':faces,'fps':25})
+    atomic_json(d/'target-track.json',{'target_id':target['id'] if target else None,'manual_face':manual,'boxes':boxes,'faces':track,'frame_status':kind,'editable_frames':len(good),'original_frames':len(boxes)-len(good),'fps':25})
     return crop,boxes
+
 def composite_target(source,generated,boxes,dest):
     import cv2,numpy as np
     original=cv2.VideoCapture(str(source));result=cv2.VideoCapture(str(generated));writer=None
     try:
-        for i,(x,y,size) in enumerate(boxes):
+        for i,b in enumerate(boxes):
             if cancel.is_set():raise InterruptedError('Cancelled')
             ok,im=original.read();ok2,gen=result.read()
             if not ok or not ok2:raise ValueError('Target output frame count mismatch')
             if writer is None:
                 h,w=im.shape[:2];writer=cv2.VideoWriter(str(dest),cv2.VideoWriter_fourcc(*'mp4v'),25,(w,h))
                 if not writer.isOpened():raise RuntimeError('Cannot open target composite writer')
-            patch=cv2.resize(gen,(size,size));roi=im[y:y+size,x:x+size]
-            # Feather crop boundary to preserve the surrounding source pixels.
-            yy,xx=np.mgrid[0:size,0:size];edge=np.minimum(np.minimum(xx,yy),np.minimum(size-1-xx,size-1-yy))
-            alpha=np.clip(edge/max(1,size*.12),0,1).astype(np.float32)[...,None]
-            roi[:]=(patch*alpha+roi*(1-alpha)).astype(np.uint8);writer.write(im)
+            if b is not None:
+                x,y,size=b;patch=cv2.resize(gen,(size,size));roi=im[y:y+size,x:x+size]
+                yy,xx=np.mgrid[0:size,0:size];edge=np.minimum(np.minimum(xx,yy),np.minimum(size-1-xx,size-1-yy))
+                # Fade modifications near unresolved intervals to avoid abrupt cuts.
+                fade=1.
+                for k in range(1,4):
+                    if (i-k>=0 and boxes[i-k] is None) or (i+k<len(boxes) and boxes[i+k] is None):fade=min(fade,k/4)
+                alpha=(np.clip(edge/max(1,size*.12),0,1)*fade).astype(np.float32)[...,None]
+                roi[:]=(patch*alpha+roi*(1-alpha)).astype(np.uint8)
+            writer.write(im)
         if result.read()[0] or original.read()[0]:raise ValueError('Target output frame count mismatch')
     finally:
         original.release();result.release()
