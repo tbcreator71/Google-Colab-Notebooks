@@ -1,0 +1,1564 @@
+import os,sys,time,uuid,threading,subprocess,queue,signal,base64,hmac,json,hashlib,shutil
+from pathlib import Path
+from fastapi import FastAPI,Request,HTTPException,UploadFile,File,Form
+from fastapi.responses import HTMLResponse,FileResponse
+from pydantic import BaseModel
+ROOT=Path(os.environ['TBDUB_ARCHIVE'])
+WORK=Path(os.environ.get('TBDUB_WORK','/content/tbdub-work'))
+REPO=Path('/content/TBDub')
+PY=Path('/content/tbdub-env/bin/python')
+W=WORK/'checkpoints'
+JOBS=WORK/'web-jobs'; JOBS.mkdir(parents=True,exist_ok=True)
+password=os.environ.get('TBDUB_PASSWORD','')
+app=FastAPI()
+lock=threading.Lock()
+state={'status':'idle','stage':'Ready','job_id':None,'started':None,'elapsed':0,'logs':['Studio ready. Waiting for a sample.'],'files':[]}
+cancel=threading.Event()
+public_jobs=set()
+def log(s):
+    line=time.strftime('%H:%M:%S ')+str(s)
+    state['logs'].append(line)
+    state['logs']=state['logs'][-500:]
+    print(line,flush=True)
+    if state['job_id']:
+        try:
+            with (JOBS/state['job_id']/'job.log').open('a') as f: f.write(line+'\n')
+        except OSError as e: print('Log write failed:',e,flush=True)
+def run(*args,cwd=None,timeout=7200):
+    log('+ '+' '.join(map(str,args)))
+    with subprocess.Popen(list(map(str,args)),cwd=cwd,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,text=True,bufsize=1,start_new_session=True) as p:
+        q=queue.Queue()
+        def reader():
+            try:
+                for line in p.stdout: q.put(line.rstrip())
+            finally: q.put(None)
+        threading.Thread(target=reader,daemon=True).start()
+        start=last=time.monotonic()
+        try:
+            while True:
+                now=time.monotonic()
+                if cancel.is_set(): raise InterruptedError('Cancelled by user')
+                if now-start>timeout: raise TimeoutError('Command timeout')
+                try:
+                    line=q.get(timeout=1)
+                    if line is None: break
+                    log(line)
+                except queue.Empty: pass
+                if now-last>=15:
+                    log(f'Process active: {now-start:.0f}s elapsed (not measured progress)'); last=now
+            if p.wait(timeout=30): raise RuntimeError(f'Command failed: {args[0]}')
+        finally:
+            if p.poll() is None: os.killpg(p.pid,signal.SIGKILL); p.wait()
+def sha(p):
+    with open(p,'rb') as f: return hashlib.file_digest(f,'sha256').hexdigest()
+def copy_checked(src,dst):
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    tmp=dst.with_name(dst.name+'.partial')
+    shutil.copyfile(src,tmp)
+    if sha(src)!=sha(tmp): raise IOError('Copy integrity failure')
+    tmp.replace(dst)
+def duration(p):
+    return float(subprocess.check_output(['ffprobe','-v','error','-show_entries','format=duration','-of','csv=p=0',str(p)],text=True,timeout=30))
+def stream_duration(p,kind):
+    data=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams',kind+':0','-show_entries','stream=duration:format=duration','-of','json',str(p)],text=True,timeout=30))
+    streams=data.get('streams',[])
+    if not streams: raise ValueError(f'No {kind} stream in input')
+    value=streams[0].get('duration')
+    if value in (None,'N/A'): value=data.get('format',{}).get('duration')
+    seconds=float(value)
+    if not __import__('math').isfinite(seconds) or seconds<=0: raise ValueError('Invalid media duration')
+    return seconds
+def effective_duration(requested,start,video_seconds,audio_seconds,mix_seconds):
+    available=min(requested,video_seconds-start,audio_seconds-start,mix_seconds-start)
+    frames=__import__('math').floor(available*25+1e-7)
+    if frames<1: raise ValueError('No complete frame in the selected common audio/video interval')
+    return frames/25
+@app.middleware('http')
+async def auth(request:Request,call_next):
+    expected='Basic '+base64.b64encode(('studio:'+password).encode()).decode()
+    if password and not hmac.compare_digest(request.headers.get('authorization',''),expected):
+        return HTMLResponse('Authentication required',401,headers={'WWW-Authenticate':'Basic realm="TBDub Studio"'})
+    # Reject browser cross-origin state-changing requests.
+    if request.method=='POST' and request.headers.get('sec-fetch-site')=='cross-site':
+        return HTMLResponse('Cross-origin request rejected',403)
+    return await call_next(request)
+def safe_drive(value):
+    if not password: raise ValueError('Drive path access requires password protection. Upload the input files instead.')
+    p=Path(value).resolve()
+    if not p.is_relative_to(Path('/content/drive/MyDrive').resolve()) or not p.is_file(): raise ValueError('Select an existing file in MyDrive')
+    return p
+async def upload_to(file,dest):
+    size=0
+    with dest.open('wb') as f:
+        while chunk:=await file.read(1024*1024):
+            size+=len(chunk)
+            if size>2*1024**3: raise ValueError('Upload limit: 2 GiB; use Drive path for larger files')
+            f.write(chunk)
+    await file.close()
+
+# Persistent project inputs and completed sample revisions. Only authenticated sessions
+# may enumerate or open projects from a previous runtime.
+PROJECTS=ROOT/'projects'
+PROJECTS.mkdir(parents=True,exist_ok=True)
+LOCAL_PROJECTS=WORK/'projects'
+LOCAL_PROJECTS.mkdir(exist_ok=True)
+def require_private():
+    if not password: raise HTTPException(403,'Enable password in cell 5 to use persistent projects')
+def project_path(pid):
+    if not __import__('re').fullmatch('[a-f0-9]{32}',pid): raise HTTPException(404)
+    p=PROJECTS/pid
+    if not (p/'project.json').is_file(): raise HTTPException(404,'Project not found')
+    return p
+def atomic_json(path,value):
+    tmp=path.with_name(path.name+'.partial')
+    tmp.write_text(json.dumps(value,indent=2))
+    tmp.replace(path)
+def read_project(pid):
+    p=project_path(pid)
+    return json.loads((p/'project.json').read_text())
+asset_checks={}
+def restore_asset(pid,entry):
+    p=project_path(pid)/entry['file']
+    dst=LOCAL_PROJECTS/pid/entry['file']
+    def fingerprint():
+        st=dst.stat();return (st.st_size,st.st_mtime_ns,entry['sha256'])
+    if dst.is_file() and asset_checks.get(str(dst))==fingerprint(): return dst
+    if not dst.is_file() or dst.stat().st_size!=entry['bytes'] or sha(dst)!=entry['sha256']:
+        copy_checked(p,dst)
+    if sha(dst)!=entry['sha256']: raise IOError('Project asset integrity mismatch')
+    asset_checks[str(dst)]=fingerprint()
+    return dst
+@app.get('/projects')
+def projects():
+    require_private()
+    items=[]
+    for p in PROJECTS.iterdir():
+        try:
+            if (p/'project.json').is_file():
+                m=read_project(p.name)
+                items.append(m)
+        except Exception: continue
+    return sorted(items,key=lambda m:m['created'],reverse=True)
+
+# Independent progress per project creation request; browser upload is measured separately.
+project_progress={}
+progress_lock=threading.Lock()
+def project_update(rid,**values):
+    with progress_lock:
+        project_progress.setdefault(rid,{}).update(values,updated=time.time())
+def project_transfer(rid,stage,role,done,total,started):
+    elapsed=max(time.monotonic()-started,0.001)
+    speed=done/elapsed
+    project_update(rid,stage=stage,role=role,done=done,total=total,speed=speed,eta=(total-done)/speed if total and speed>0 else None)
+def project_copy(rid,role,src,dst,stage):
+    dst.parent.mkdir(parents=True,exist_ok=True)
+    tmp=dst.with_name(dst.name+'.partial')
+    total=src.stat().st_size;done=0;started=time.monotonic()
+    digest=hashlib.sha256()
+    project_transfer(rid,stage,role,0,total,started)
+    with src.open('rb') as f,tmp.open('wb') as out:
+        while chunk:=f.read(4*1024*1024):
+            out.write(chunk);digest.update(chunk);done+=len(chunk)
+            project_transfer(rid,stage,role,done,total,started)
+    project_update(rid,stage='Verifying '+stage,role=role,done=0,total=total,speed=None,eta=None)
+    check=hashlib.sha256();done=0;started=time.monotonic()
+    with tmp.open('rb') as f:
+        while chunk:=f.read(4*1024*1024):
+            check.update(chunk);done+=len(chunk)
+            project_transfer(rid,'Verifying '+stage,role,done,total,started)
+    if done!=total or check.digest()!=digest.digest(): raise IOError('Copy integrity failure')
+    tmp.replace(dst)
+    return digest.hexdigest()
+async def project_upload(rid,role,file,dest):
+    total=file.size or 0;done=0;started=time.monotonic();digest=hashlib.sha256()
+    project_transfer(rid,'Staging uploaded file to SSD',role,0,total,started)
+    with dest.open('wb') as f:
+        while chunk:=await file.read(4*1024*1024):
+            done+=len(chunk)
+            if done>2*1024**3: raise ValueError('Upload limit: 2 GiB; use Drive path for larger files')
+            await __import__('asyncio').to_thread(f.write,chunk)
+            digest.update(chunk)
+            project_transfer(rid,'Staging uploaded file to SSD',role,done,total,started)
+    await file.close()
+    return digest.hexdigest()
+@app.get('/projects/progress/{rid}')
+def project_creation_progress(rid:str):
+    require_private()
+    if not __import__('re').fullmatch('[a-f0-9]{32}',rid): raise HTTPException(400,'Invalid request ID')
+    with progress_lock: return dict(project_progress.get(rid,{'stage':'Waiting for upload / server request','done':0,'total':0}))
+
+
+UPLOAD_ROOT=WORK/'project-uploads';UPLOAD_ROOT.mkdir(parents=True,exist_ok=True)
+UPLOAD_CHUNK=8*1024*1024
+UPLOAD_MAX=10*1024**3
+upload_guard=threading.Lock()
+class UploadInit(BaseModel):
+    name:str
+    size:int
+    fingerprint:str
+class UploadFinish(BaseModel):
+    size:int
+def upload_dir(uid):
+    if not __import__('re').fullmatch('[a-f0-9]{32}',uid): raise HTTPException(400,'Invalid upload ID')
+    return UPLOAD_ROOT/uid
+def upload_manifest(uid):
+    p=upload_dir(uid)/'upload.json'
+    if not p.is_file(): raise HTTPException(404,'Upload session expired; select the file again')
+    return json.loads(p.read_text())
+def upload_offset(uid):
+    p=upload_dir(uid)/'data.partial'
+    return p.stat().st_size if p.is_file() else 0
+@app.post('/uploads/init')
+def init_upload(req:UploadInit):
+    require_private()
+    if not 0<req.size<=UPLOAD_MAX or not __import__('re').fullmatch('[a-f0-9]{64}',req.fingerprint): raise HTTPException(400,'Invalid file size or fingerprint; maximum 10 GiB per file')
+    with upload_guard:
+        for p in UPLOAD_ROOT.glob('*/upload.json'):
+            try:
+                m=json.loads(p.read_text())
+                if m['fingerprint']==req.fingerprint and m['size']==req.size and m['name']==req.name and not m.get('consumed'):
+                    return {'id':m['id'],'offset':upload_offset(m['id']),'sealed':m.get('sealed',False),'chunk_size':UPLOAD_CHUNK}
+            except (OSError,ValueError,KeyError): continue
+        if shutil.disk_usage(WORK).free<req.size+1024**3: raise HTTPException(507,'Insufficient local storage')
+        uid=uuid.uuid4().hex;d=upload_dir(uid);d.mkdir()
+        atomic_json(d/'upload.json',{'id':uid,'name':req.name[:255],'size':req.size,'fingerprint':req.fingerprint,'sealed':False})
+        return {'id':uid,'offset':0,'sealed':False,'chunk_size':UPLOAD_CHUNK}
+@app.get('/uploads/{uid}')
+def upload_status(uid:str):
+    require_private()
+    with upload_guard:
+        m=upload_manifest(uid)
+        return {'offset':upload_offset(uid),'sealed':m.get('sealed',False),'size':m['size']}
+@app.post('/uploads/{uid}/chunk')
+async def upload_chunk(uid:str,request:Request,offset:int):
+    require_private()
+    # Read at most one bounded chunk even if a client supplies an incorrect Content-Length.
+    length=int(request.headers.get('content-length','0'))
+    if length<=0 or length>UPLOAD_CHUNK: raise HTTPException(413,'Chunk must be 1–8 MiB')
+    data=bytearray()
+    async for piece in request.stream():
+        data.extend(piece)
+        if len(data)>UPLOAD_CHUNK: raise HTTPException(413,'Chunk too large')
+    if len(data)!=length: raise HTTPException(400,'Incomplete chunk')
+    expected=request.headers.get('x-chunk-sha256','')
+    if not hmac.compare_digest(hashlib.sha256(data).hexdigest(),expected): raise HTTPException(400,'Chunk checksum mismatch')
+    def append():
+        with upload_guard:
+            m=upload_manifest(uid);current=upload_offset(uid)
+            if m.get('sealed') or m.get('consumed'): raise HTTPException(409,'Upload already finalized')
+            if current!=offset: raise HTTPException(409,detail={'offset':current})
+            if current+len(data)>m['size']: raise HTTPException(400,'Chunk exceeds declared file size')
+            with (upload_dir(uid)/'data.partial').open('ab') as f:f.write(data)
+            return {'offset':current+len(data)}
+    return await __import__('asyncio').to_thread(append)
+@app.post('/uploads/{uid}/finish')
+def finish_upload(uid:str,req:UploadFinish):
+    require_private()
+    with upload_guard:
+        m=upload_manifest(uid)
+        if req.size!=m['size'] or upload_offset(uid)!=m['size']: raise HTTPException(409,'Upload incomplete')
+        m['sealed']=True;atomic_json(upload_dir(uid)/'upload.json',m)
+        return {'id':uid,'size':m['size']}
+def sealed_upload(uid):
+    m=upload_manifest(uid);p=upload_dir(uid)/'data.partial'
+    if not m.get('sealed') or m.get('consumed') or not p.is_file() or p.stat().st_size!=m['size']: raise ValueError('Upload not complete; select the file again')
+    return p
+def consume_upload(uid):
+    # Only delete temporary upload bytes after project inputs have been verified and committed.
+    if uid:
+        with upload_guard:
+            shutil.rmtree(upload_dir(uid),ignore_errors=True)
+def make_test_video(rid,src,dst,height,seconds):
+    # Test project only, original file stays unchanged until temporary upload is consumed.
+    # Retain frame rate and original aspect ratio; take the initial interval.
+    project_update(rid,stage='Preparing reduced test video',role='video',done=0,total=0,speed=None,eta=None)
+    cmd=['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(src),'-map','0:v:0','-map','0:a:0?']
+    if seconds:cmd+=['-t',str(seconds)]
+    if height:cmd+=['-vf',f"scale=-2:min(ih\\,{height})"]
+    cmd+=['-c:v','libx264','-preset','fast','-crf','23','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-movflags','+faststart',str(dst)]
+    subprocess.run(cmd,check=True,timeout=3600)
+    return sha(dst)
+
+@app.post('/projects')
+async def create_project(name:str=Form(...),video:UploadFile|None=File(None),song:UploadFile|None=File(None),vocals:UploadFile|None=File(None),video_path:str=Form(''),song_path:str=Form(''),vocals_path:str=Form(''),request_id:str=Form(''),video_upload_id:str=Form(''),song_upload_id:str=Form(''),vocals_upload_id:str=Form(''),test_height:int=Form(0),test_seconds:int=Form(0),local_test:bool=Form(False)):
+    require_private()
+    if test_height not in (0,360,480,720,1080) or test_seconds not in (0,15,30,60): raise HTTPException(400,'Invalid test reduction settings')
+    if not name.strip() or len(name)>120: raise HTTPException(400,'Enter a project name of 1–120 characters')
+    if not lock.acquire(False): raise HTTPException(409,'Another operation is active')
+    rid=request_id or uuid.uuid4().hex
+    if not __import__('re').fullmatch('[a-f0-9]{32}',rid):
+        lock.release();raise HTTPException(400,'Invalid request ID')
+    pid=uuid.uuid4().hex; local=LOCAL_PROJECTS/pid
+    dest=PROJECTS/pid
+    project_update(rid,status='running',stage='Preparing project',started=time.time(),done=0,total=0)
+    try:
+        local.mkdir()
+        assets={}
+        for role,upload,path,kind,uid in [('video',video,video_path,'v',video_upload_id),('song',song,song_path,'a',song_upload_id),('vocals',vocals,vocals_path,'a',vocals_upload_id)]:
+            target=local/(role+'.media')
+            if uid: digest=await __import__('asyncio').to_thread(project_copy,rid,role,sealed_upload(uid),target,'Staging uploaded file to SSD')
+            elif upload and upload.filename: digest=await project_upload(rid,role,upload,target)
+            elif path.strip(): digest=await __import__('asyncio').to_thread(project_copy,rid,role,safe_drive(path.strip()),target,'Copying Drive input to SSD')
+            elif role=='video': raise ValueError('Video is required')
+            else: continue
+            if role=='video' and local_test:
+                project_update(rid,stage='Normalizing local test recording',role='video',done=0,total=0,speed=None,eta=None)
+                reduced=local/'normalized-test.mp4'
+                await __import__('asyncio').to_thread(subprocess.run,['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(target),'-map','0:v:0','-map','0:a:0?','-vf','fps=25','-c:v','libx264','-preset','fast','-crf','18','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-movflags','+faststart',str(reduced)],check=True,timeout=3600)
+                reduced.replace(target);digest=await __import__('asyncio').to_thread(sha,target)
+            elif role=='video' and (test_height or test_seconds):
+                reduced=local/'test-video.mp4'
+                digest=await __import__('asyncio').to_thread(make_test_video,rid,target,reduced,test_height,test_seconds)
+                reduced.replace(target)
+            project_update(rid,stage='Inspecting media',role=role,done=0,total=0,speed=None,eta=None)
+            seconds=await __import__('asyncio').to_thread(stream_duration,target,kind)
+            assets[role]={'file':target.name,'bytes':target.stat().st_size,'sha256':digest,'duration':seconds}
+        if 'song' not in assets:
+            # Original video's soundtrack is the fallback master.
+            stream_duration(local/'video.media','a')
+        m={'schema':1,'id':pid,'name':name.strip(),'created':time.time(),'assets':assets,'test_reduction':{'height':test_height,'seconds':test_seconds,'local':local_test} if test_height or test_seconds or local_test else None}
+        dest.mkdir()
+        for role,entry in assets.items():
+            digest=await __import__('asyncio').to_thread(project_copy,rid,role,local/entry['file'],dest/entry['file'],'Saving to Google Drive')
+            if digest!=entry['sha256']: raise IOError('Project asset integrity mismatch')
+        atomic_json(dest/'project.json',m)
+        for uid in (video_upload_id,song_upload_id,vocals_upload_id):
+            if uid: consume_upload(uid)
+        project_update(rid,status='complete',stage='Project saved',project_id=pid,done=1,total=1,speed=None,eta=0)
+        return m
+    except Exception as e:
+        project_update(rid,status='failed',stage='Project creation failed',error=str(e),eta=None)
+        shutil.rmtree(local,ignore_errors=True)
+        if dest.exists() and not (dest/'project.json').exists(): shutil.rmtree(dest,ignore_errors=True)
+        raise HTTPException(400,str(e))
+    finally: lock.release()
+@app.get('/projects/{pid}/results')
+def project_results(pid:str):
+    require_private(); project_path(pid)
+    items=[]
+    for p in (ROOT/'results').glob('*/complete.json'):
+        try:
+            m=json.loads(p.read_text())
+            if m.get('project_id')==pid:
+                m['job_id']=p.parent.name; items.append(m)
+        except Exception: continue
+    return sorted(items,key=lambda m:m.get('created',0),reverse=True)
+
+
+# Frame-based timeline on original CFR video, not the 25 FPS inference sample.
+from fractions import Fraction
+def video_info(p):
+    data=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=avg_frame_rate,r_frame_rate,nb_frames,width,height,duration','-of','json',str(p)],text=True,timeout=60))['streams'][0]
+    fps=Fraction(data['avg_frame_rate'])
+    if fps<=0: raise ValueError('Invalid video frame rate')
+    # Decode timestamps to validate CFR and obtain real frame count, not a duration estimate.
+    raw=subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','frame=best_effort_timestamp_time','-of','json',str(p)],text=True,timeout=600)
+    times=[float(f['best_effort_timestamp_time']) for f in json.loads(raw)['frames']]
+    if not times: raise ValueError('No decodable video frames')
+    if abs(times[0])>0.002: raise ValueError('Video timestamps do not start at zero; normalize source first')
+    if any(abs((t-times[0])-i/float(fps))>0.002 for i,t in enumerate(times)): raise ValueError('Non-constant frame timestamps detected; convert VFR before importing')
+    return {'fps_num':fps.numerator,'fps_den':fps.denominator,'frames':len(times),'width':data['width'],'height':data['height']}
+def make_scenes(cuts,total):
+    bounds=sorted(set([0,total]+[int(x) for x in cuts if 0<int(x)<total]))
+    return [{'id':uuid.uuid4().hex,'start_frame':a,'end_frame':b,'selected':False} for a,b in zip(bounds,bounds[1:])]
+def validate_timeline(t):
+    cursor=0
+    ids=set()
+    for scene in t['scenes']:
+        a,b=scene['start_frame'],scene['end_frame']
+        if type(a)!=int or type(b)!=int or a!=cursor or b<=a or b>t['video']['frames'] or scene['id'] in ids: raise ValueError('Timeline must cover every original frame exactly once')
+        ids.add(scene['id']);cursor=b
+    if cursor!=t['video']['frames']: raise ValueError('Timeline does not cover original video')
+    return t
+def timeline_path(pid): return project_path(pid)/'timeline.json'
+def read_timeline(pid):
+    p=timeline_path(pid)
+    if not p.is_file(): return None
+    t=validate_timeline(json.loads(p.read_text()))
+    if t['video_sha256']!=read_project(pid)['assets']['video']['sha256']: raise ValueError('Timeline source identity mismatch')
+    return t
+def save_timeline(pid,t):
+    validate_timeline(t);t['revision']=uuid.uuid4().hex
+    atomic_json(timeline_path(pid),t)
+    return t
+def scene_dir(pid):
+    p=LOCAL_PROJECTS/pid/'thumbs';p.mkdir(parents=True,exist_ok=True);return p
+@app.get('/projects/{pid}/timeline')
+def get_timeline(pid:str):
+    require_private()
+    return read_timeline(pid)
+@app.post('/projects/{pid}/detect')
+def detect(pid:str,threshold:float=Form(27.0),min_frames:int=Form(12)):
+    require_private()
+    if not (1<=threshold<=100 and 1<=min_frames<=300): raise HTTPException(400,'Invalid scene detection settings')
+    if not lock.acquire(False): raise HTTPException(409,'Another operation is active')
+    try:
+        if read_timeline(pid) is not None: raise HTTPException(409,'Timeline already exists; edit it instead')
+        pm=read_project(pid);video=restore_asset(pid,pm['assets']['video'])
+        info=video_info(video)
+        from scenedetect import open_video,SceneManager,ContentDetector
+        reader=open_video(str(video)); manager=SceneManager()
+        manager.add_detector(ContentDetector(threshold=threshold,min_scene_len=min_frames))
+        manager.detect_scenes(video=reader)
+        cuts=[a.get_frames() for a,b in manager.get_scene_list()]
+        t={'schema':1,'video_sha256':pm['assets']['video']['sha256'],'video':info,'scenes':make_scenes(cuts,info['frames']),'detector':{'threshold':threshold,'min_frames':min_frames}}
+        return save_timeline(pid,t)
+    except HTTPException: raise
+    except Exception as e: raise HTTPException(400,str(e))
+    finally: lock.release()
+
+analysis_state={'status':'idle','pid':None,'stage':'Ready','done':0,'total':0,'error':None}
+def analyze_scenes(pid,mode='balanced',redetect=False,expected_revision=None):
+    pm=read_project(pid);video=restore_asset(pid,pm['assets']['video'])
+    old=read_timeline(pid)
+    if old and redetect and old['revision']!=expected_revision: raise ValueError('Timeline changed; reload')
+    if not old or redetect:
+        analysis_state.update(stage='Detecting shot boundaries',done=0,total=0)
+        info=video_info(video)
+        from scenedetect import open_video,SceneManager,AdaptiveDetector
+        reader=open_video(str(video));manager=SceneManager()
+        ratio,minimum,seconds={'sensitive':(2.5,12,0.35),'balanced':(3.2,18,0.65),'conservative':(4.0,24,1.0)}[mode]
+        fps=info['fps_num']/info['fps_den']
+        manager.add_detector(AdaptiveDetector(adaptive_threshold=ratio,min_content_val=minimum,min_scene_len=max(1,round(seconds*fps)),window_width=2))
+        def on_cut(frame,number):
+            if cancel.is_set(): raise InterruptedError('Analysis cancelled')
+            analysis_state.update(done=min(int(number),info['frames']),total=info['frames'])
+        manager.detect_scenes(video=reader,callback=on_cut)
+        cuts=[a.get_frames() for a,b in manager.get_scene_list()]
+        t={'schema':1,'video_sha256':pm['assets']['video']['sha256'],'video':info,'scenes':make_scenes(cuts,info['frames']),'detector':{'method':'adaptive','mode':mode,'adaptive_threshold':ratio,'min_content_val':minimum,'min_scene_seconds':seconds}}
+    else:
+        t=old
+    import cv2
+    detector,recognizer=face_models()
+    backend='yunet-sface'
+    reference=read_target(pid)
+    if reference and reference['source_sha256']!=t['video_sha256']:raise ValueError('Reference belongs to a different video')
+    cap=cv2.VideoCapture(str(video))
+    if not cap.isOpened(): raise RuntimeError('Cannot decode video for scene analysis')
+    fps=t['video']['fps_num']/t['video']['fps_den']
+    analysis_state.update(stage='Creating thumbnails and checking visible faces',done=0,total=len(t['scenes']))
+    try:
+        # Sampling 5–12 evenly distributed frames per shot avoids single-frame guesses.
+        for i,x in enumerate(t['scenes']):
+            if cancel.is_set(): raise InterruptedError('Analysis cancelled')
+            a,b=x['start_frame'],x['end_frame'];count=b-a
+            samples=sorted(set(a+round((count-1)*j/max(1,min(11,count-1))) for j in range(min(12,count))))
+            hits=multi=decoded=0;best=None;best_score=-1;mid=(a+b-1)//2
+            matches=[];uncertain=other=0;best_target=None;best_target_score=-1
+            for f in samples:
+                cap.set(cv2.CAP_PROP_POS_FRAMES,f);ok,im=cap.read()
+                if not ok: continue
+                decoded+=1
+                found=detect_faces(im,detector,recognizer)
+                sizes=[(f['box'][2]-f['box'][0])*(f['box'][3]-f['box'][1]) for f in found if f['box'][2]-f['box'][0]>=.075 and f['box'][3]-f['box'][1]>=.10]
+                hits+=bool(sizes);multi+=len(sizes)>1
+                score=(max(sizes) if sizes else 0)*10-abs(f-mid)/max(1,count)*.1
+                if score>best_score:best_score=score;best=im
+                if reference:
+                    face,match_label,confidence=pick_match(found,reference['refs'])
+                    if face:
+                        matches.append({'frame':f,'box':face['box'],'score':round(confidence,3)});other+=max(0,len(found)-1)
+                        if confidence>best_target_score:best_target_score=confidence;best_target=(im,face['box'])
+                    elif match_label=='uncertain':uncertain+=1
+            if best_target is not None:
+                best,box=best_target
+                best=best.copy();h,w=best.shape[:2];x1,y1,x2,y2=box
+                cv2.rectangle(best,(int(x1*w),int(y1*h)),(min(w-1,int(x2*w)),min(h-1,int(y2*h))),(70,210,120),max(2,round(w/320)))
+            if best is not None:
+                h,w=best.shape[:2];thumb=cv2.resize(best,(480,max(1,round(h*480/w))),interpolation=cv2.INTER_AREA)
+                p=scene_dir(pid)/(f'{mid}.jpg');tmp=p.with_name(uuid.uuid4().hex+'.jpg')
+                if cv2.imwrite(str(tmp),thumb,[cv2.IMWRITE_JPEG_QUALITY,85]):
+                    tmp.replace(p)
+                    archived=project_path(pid)/'thumbnails'/p.name;archived.parent.mkdir(exist_ok=True)
+                    shutil.copyfile(p,archived)
+            ratio=hits/max(1,decoded);duration=count/fps
+            label='unknown' if decoded==0 else ('multiple' if multi else ('candidate' if ratio>=.6 and .8<=duration<=15 else ('review' if hits else 'no_face')))
+            x['analysis']={'label':label,'samples':decoded,'face_samples':hits,'multiple_samples':multi,'backend':backend,'face_ratio':round(ratio,2)}
+            if reference:
+                match_ratio=len(matches)/max(1,len(samples));missing=len(samples)-decoded
+                match_label='target' if match_ratio>=.8 and not uncertain and not missing and .1<=duration<=15 else ('review' if matches or uncertain or missing else 'absent')
+                x['target']={'id':reference['id'],'label':match_label,'samples':len(samples),'matches':matches,'ratio':round(match_ratio,2),'other_faces':other,'uncertain':uncertain}
+                if match_label!='target':x['selected']=False
+            # Recommendations are not approvals.
+            analysis_state.update(done=i+1,total=len(t['scenes']))
+    finally:
+        cap.release()
+    if old and redetect:
+        history=project_path(pid)/'timeline-history';history.mkdir(exist_ok=True)
+        atomic_json(history/(old['revision']+'.json'),old)
+        # Exact boundary matches retain IDs and selections so approved versions stay linked.
+        previous={(x['start_frame'],x['end_frame']):x for x in old['scenes']}
+        for x in t['scenes']:
+            p=previous.get((x['start_frame'],x['end_frame']))
+            if p:x.update(id=p['id'],selected=p['selected'] and (not reference or x.get('target',{}).get('label')=='target'))
+    return save_timeline(pid,t)
+class AnalysisRequest(BaseModel):
+    mode:str='balanced'
+    redetect:bool=False
+    revision:str|None=None
+@app.get('/projects/{pid}/analysis')
+def analysis_status(pid:str):
+    require_private()
+    return dict(analysis_state) if analysis_state['pid']==pid else {'status':'idle'}
+@app.post('/projects/{pid}/analysis')
+def start_analysis(pid:str,req:AnalysisRequest):
+    require_private()
+    if req.mode not in ('balanced','sensitive','conservative'):raise HTTPException(400,'Unknown detection mode')
+    if not lock.acquire(False):raise HTTPException(409,'Another operation is active')
+    cancel.clear()
+    analysis_state.update(status='running',pid=pid,stage='Restoring source',done=0,total=0,error=None)
+    state.update(status='running',stage='Analyzing scenes',job_id=None,started=time.monotonic(),elapsed=0,logs=[],files=[],effective_duration=None,archive_path=None,file_sizes={})
+    def worker():
+        try:
+            analyze_scenes(pid,req.mode,req.redetect,req.revision)
+            analysis_state.update(status='complete',stage='Analysis complete')
+            state.update(status='complete',stage='Scene analysis complete')
+        except Exception as e:
+            analysis_state.update(status='failed',error=str(e),stage='Analysis stopped')
+            state.update(status='failed',stage='Scene analysis stopped');log(str(e))
+        finally:
+            state['elapsed']=time.monotonic()-state['started'];lock.release()
+    threading.Thread(target=worker,daemon=True).start()
+    return {'started':True}
+@app.get('/projects/{pid}/source')
+def preview_source(pid:str):
+    require_private()
+    # Read the saved original directly, no GPU or additional transcoding.
+    pm=read_project(pid);entry=pm['assets']['video']
+    p=LOCAL_PROJECTS/pid/entry['file']
+    if not p.is_file():p=project_path(pid)/entry['file']
+    if not p.is_file():raise HTTPException(404,'Source missing')
+    return FileResponse(p,media_type='video/mp4')
+
+
+def target_file(pid):return project_path(pid)/'target.json'
+def read_target(pid):
+    p=target_file(pid)
+    return json.loads(p.read_text()) if p.is_file() else None
+def face_models():
+    import cv2, urllib.request
+    root=WORK/'face-models';root.mkdir(exist_ok=True)
+    models=[('face_detection_yunet_2023mar.onnx','face_detection_yunet'),('face_recognition_sface_2021dec.onnx','face_recognition_sface')]
+    for filename,folder in models:
+        p=root/filename
+        if not p.is_file() or p.stat().st_size<100000:
+            tmp=p.with_suffix('.partial')
+            url=f'https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/{folder}/{filename}'
+            with urllib.request.urlopen(url,timeout=60) as response,tmp.open('wb') as out:shutil.copyfileobj(response,out)
+            if tmp.stat().st_size<100000:raise RuntimeError('Face model download incomplete')
+            tmp.replace(p)
+    detector=cv2.FaceDetectorYN.create(str(root/models[0][0]),'',(320,320),0.85,0.3,5000)
+    recognizer=cv2.FaceRecognizerSF.create(str(root/models[1][0]),'')
+    return detector,recognizer
+def detect_faces(im,detector,recognizer):
+    import cv2,numpy as np
+    h,w=im.shape[:2];scale=min(1.,960/max(h,w))
+    small=cv2.resize(im,(max(1,round(w*scale)),max(1,round(h*scale)))) if scale<1 else im
+    sh,sw=small.shape[:2];detector.setInputSize((sw,sh))
+    _,rows=detector.detect(small);out=[]
+    for row in ([] if rows is None else rows):
+        x,y,bw,bh=map(float,row[:4])
+        if min(bw,bh)<24:continue
+        aligned=recognizer.alignCrop(small,row)
+        feature=recognizer.feature(aligned).reshape(-1).astype(float)
+        norm=np.linalg.norm(feature)
+        if norm<1e-8:continue
+        out.append({'box':[max(0.,x/sw),max(0.,y/sh),min(1.,(x+bw)/sw),min(1.,(y+bh)/sh)],'feature':(feature/norm).tolist()})
+    return out
+def pick_match(faces,refs):
+    import numpy as np
+    ranked=sorted([(max(float(np.dot(f['feature'],ref)) for ref in refs),i) for i,f in enumerate(faces)],reverse=True)
+    if not ranked:return None,'absent',None
+    score,i=ranked[0]
+    if score<.42:return None,'absent',score
+    if score<.50 or (len(ranked)>1 and score-ranked[1][0]<.10):return None,'uncertain',score
+    return faces[i],'matched',score
+def read_frame(cap,f):
+    import cv2
+    cap.set(cv2.CAP_PROP_POS_FRAMES,int(f));ok,im=cap.read()
+    if not ok:raise RuntimeError(f'Cannot decode frame {f}')
+    return im
+
+@app.get('/projects/{pid}/target')
+def get_target(pid:str):
+    require_private()
+    t=read_target(pid)
+    return {'configured':bool(t),'has_photo':bool(t and t.get('photo')),'id':t.get('id') if t else None}
+@app.get('/projects/{pid}/target/photo')
+def target_photo(pid:str):
+    require_private()
+    t=read_target(pid)
+    if not t or not t.get('photo'):raise HTTPException(404,'No reference photo')
+    name=t['photo']
+    if not __import__('re').fullmatch(r'[a-f0-9]{32}\.jpg',name):raise HTTPException(400,'Invalid reference')
+    p=project_path(pid)/'target-photos'/name
+    if not p.is_file():raise HTTPException(404,'Reference photo missing')
+    return FileResponse(p,media_type='image/jpeg')
+@app.post('/projects/{pid}/target')
+async def choose_target(pid:str,photo:UploadFile=File(...)):
+    require_private()
+    if not lock.acquire(False):raise HTTPException(409,'Another operation is active')
+    try:
+        import cv2,numpy as np
+        pm=read_project(pid)
+        raw=await photo.read(12*1024*1024+1)
+        if not raw or len(raw)>12*1024*1024:raise ValueError('Choose a JPG or PNG up to 12 MiB')
+        from PIL import Image,ImageOps
+        import io
+        with Image.open(io.BytesIO(raw)) as image:
+            if image.format not in ('JPEG','PNG','WEBP'):raise ValueError('Choose a JPG, PNG or WebP photo')
+            if image.width*image.height>24000000:raise ValueError('Reference photo is too large; resize it first')
+            image=ImageOps.exif_transpose(image).convert('RGB')
+            image.thumbnail((1600,1600))
+            im=cv2.cvtColor(np.asarray(image),cv2.COLOR_RGB2BGR)
+        detector,recognizer=await __import__('asyncio').to_thread(face_models)
+        faces=await __import__('asyncio').to_thread(detect_faces,im,detector,recognizer)
+        if len(faces)!=1:raise ValueError('Reference photo must contain exactly one clear detectable face')
+        face=faces[0];uid=uuid.uuid4().hex;folder=project_path(pid)/'target-photos';folder.mkdir(exist_ok=True)
+        path=folder/(uid+'.jpg')
+        if not cv2.imwrite(str(path),im,[cv2.IMWRITE_JPEG_QUALITY,92]):raise IOError('Cannot save reference photo')
+        target={'id':uid,'photo':path.name,'box':face['box'],'refs':[face['feature']],'source_sha256':pm['assets']['video']['sha256']}
+        previous=read_target(pid)
+        saved=read_approvals(pid)
+        if saved:
+            history=project_path(pid)/'approval-history';history.mkdir(exist_ok=True)
+            atomic_json(history/(uuid.uuid4().hex+'.json'),saved)
+            atomic_json(approvals_path(pid),{})
+        atomic_json(target_file(pid),target)
+        shutil.rmtree(project_path(pid)/'thumbnails',ignore_errors=True)
+        shutil.rmtree(LOCAL_PROJECTS/pid/'thumbs',ignore_errors=True)
+        t=read_timeline(pid)
+        if t:
+            for z in t['scenes']:z.pop('target',None);z['selected']=False
+            save_timeline(pid,t)
+        return {'configured':True,'id':uid}
+    except Exception as e:raise HTTPException(400,str(e))
+    finally:
+        try:await photo.close()
+        finally:lock.release()
+def annotate_target(pid,t,video):
+    import cv2
+    target=read_target(pid)
+    if not target:return t
+    if target['source_sha256']!=t['video_sha256']:raise ValueError('Target reference belongs to a different source')
+    detector,recognizer=face_models();cap=cv2.VideoCapture(str(video))
+    analysis_state.update(stage='Annotating target appearance',done=0,total=len(t['scenes']))
+    try:
+        for i,x in enumerate(t['scenes']):
+            if cancel.is_set():raise InterruptedError('Analysis cancelled')
+            a,b=x['start_frame'],x['end_frame'];count=b-a
+            frames=sorted(set(a+round((count-1)*j/max(1,min(11,count-1))) for j in range(min(12,count))))
+            matches=[];uncertain=0;other=0;missing=0
+            for f in frames:
+                try:im=read_frame(cap,f)
+                except RuntimeError:missing+=1;continue
+                faces=detect_faces(im,detector,recognizer);face,label,score=pick_match(faces,target['refs'])
+                if face:matches.append({'frame':f,'box':face['box'],'score':round(score,3)});other+=max(0,len(faces)-1)
+                elif label=='uncertain':uncertain+=1
+            ratio=len(matches)/max(1,len(frames));dur=count*t['video']['fps_den']/t['video']['fps_num']
+            label='target' if ratio>=.8 and not uncertain and not missing and .1<=dur<=15 else ('review' if matches or uncertain or missing else 'absent')
+            x['target']={'id':target['id'],'label':label,'samples':len(frames),'matches':matches,'ratio':round(ratio,2),'other_faces':other,'uncertain':uncertain}
+            if label!='target':x['selected']=False
+            analysis_state.update(done=i+1,total=len(t['scenes']))
+    finally:cap.release()
+    return t
+def make_target_crop(pid,sid,source,d):
+    # Re-detect the chosen reference in EVERY inference frame. No interpolation
+    # across identity gaps, and never fall back to the largest/most confident face.
+    import cv2,numpy as np
+    target=read_target(pid)
+    if not target:return source,None
+    if not sid:raise ValueError('Target configured: choose an annotated timeline scene')
+    t=read_timeline(pid);scene=next((x for x in t['scenes'] if x['id']==sid),None)
+    if not scene or scene.get('target',{}).get('id')!=target['id'] or scene['target']['label']!='target':raise ValueError('Target annotation missing or uncertain; review before processing')
+    detector,recognizer=face_models();cap=cv2.VideoCapture(str(source));boxes=[];faces=[]
+    crop=d/'target-crop.mp4';writer=None
+    try:
+        while True:
+            if cancel.is_set():raise InterruptedError('Cancelled')
+            ok,im=cap.read()
+            if not ok:break
+            found=detect_faces(im,detector,recognizer);face,label,score=pick_match(found,target['refs'])
+            if not face:raise ValueError(f'Target not confidently matched at inference frame {len(boxes)}; split or choose a clearer shot')
+            h,w=im.shape[:2];x1,y1,x2,y2=np.array(face['box'])*[w,h,w,h]
+            side=max(x2-x1,y2-y1)*1.65;cx=(x1+x2)/2;cy=(y1+y2)/2
+            side=min(side,w,h);x=int(max(0,min(w-side,cx-side/2)));y=int(max(0,min(h-side,cy-side/2)));size=max(2,int(side))
+            # Refuse overlapping non-target faces rather than modifying another person.
+            for other in found:
+                if other is face:continue
+                ox1,oy1,ox2,oy2=np.array(other['box'])*[w,h,w,h]
+                if max(x,ox1)<min(x+size,ox2) and max(y,oy1)<min(y+size,oy2):raise ValueError('Another face overlaps target crop; split or skip this shot')
+            if writer is None:
+                writer=cv2.VideoWriter(str(crop),cv2.VideoWriter_fourcc(*'mp4v'),25,(512,512))
+                if not writer.isOpened():raise RuntimeError('Cannot open target crop writer')
+            writer.write(cv2.resize(im[y:y+size,x:x+size],(512,512)))
+            boxes.append([x,y,size]);faces.append(face['box'])
+    finally:
+        cap.release()
+        if writer:writer.release()
+    if not boxes:raise ValueError('No target crop frames')
+    atomic_json(d/'target-track.json',{'target_id':target['id'],'boxes':boxes,'faces':faces,'fps':25})
+    return crop,boxes
+def composite_target(source,generated,boxes,dest):
+    import cv2,numpy as np
+    original=cv2.VideoCapture(str(source));result=cv2.VideoCapture(str(generated));writer=None
+    try:
+        for i,(x,y,size) in enumerate(boxes):
+            if cancel.is_set():raise InterruptedError('Cancelled')
+            ok,im=original.read();ok2,gen=result.read()
+            if not ok or not ok2:raise ValueError('Target output frame count mismatch')
+            if writer is None:
+                h,w=im.shape[:2];writer=cv2.VideoWriter(str(dest),cv2.VideoWriter_fourcc(*'mp4v'),25,(w,h))
+                if not writer.isOpened():raise RuntimeError('Cannot open target composite writer')
+            patch=cv2.resize(gen,(size,size));roi=im[y:y+size,x:x+size]
+            # Feather crop boundary to preserve the surrounding source pixels.
+            yy,xx=np.mgrid[0:size,0:size];edge=np.minimum(np.minimum(xx,yy),np.minimum(size-1-xx,size-1-yy))
+            alpha=np.clip(edge/max(1,size*.12),0,1).astype(np.float32)[...,None]
+            roi[:]=(patch*alpha+roi*(1-alpha)).astype(np.uint8);writer.write(im)
+        if result.read()[0] or original.read()[0]:raise ValueError('Target output frame count mismatch')
+    finally:
+        original.release();result.release()
+        if writer:writer.release()
+    return dest
+
+class TimelineEdit(BaseModel):
+    revision:str
+    action:str
+    scene_id:str
+    frame:int|None=None
+    selected:bool|None=None
+@app.post('/projects/{pid}/timeline/edit')
+def edit_timeline(pid:str,edit:TimelineEdit):
+    require_private()
+    if not lock.acquire(False): raise HTTPException(409,'Another operation is active')
+    try:
+        t=read_timeline(pid)
+        if not t or t['revision']!=edit.revision: raise HTTPException(409,'Timeline changed; reload')
+        scenes=t['scenes'];target=read_target(pid)
+        def eligible(scene):
+            seconds=(scene['end_frame']-scene['start_frame'])*t['video']['fps_den']/t['video']['fps_num']
+            annotation=scene.get('target',{})
+            return .1<=seconds<=15 and (not target or (annotation.get('id')==target['id'] and annotation.get('label')=='target'))
+        if edit.action in ('select_all','select_none','select_candidates'):
+            for scene in scenes:
+                scene['selected']=edit.action=='select_all' or (edit.action=='select_candidates' and (scene.get('target',{}).get('label')=='target' if read_target(pid) else scene.get('analysis',{}).get('label')=='candidate'))
+                if not eligible(scene):scene['selected']=False
+            return save_timeline(pid,t)
+        i=next((i for i,x in enumerate(scenes) if x['id']==edit.scene_id),-1)
+        if i<0: raise ValueError('Scene not found')
+        x=scenes[i];a,b=x['start_frame'],x['end_frame']
+        if edit.action=='select':
+            if edit.selected is None: raise ValueError('Missing selection')
+            if edit.selected and not eligible(x):raise ValueError('Scene is not eligible; refresh annotations or split the shot')
+            x['selected']=edit.selected
+        elif edit.action=='split':
+            f=edit.frame
+            if f is None or not a<f<b: raise ValueError('Split must be inside scene')
+            scenes[i:i+1]=[{'id':uuid.uuid4().hex,'start_frame':a,'end_frame':f,'selected':x['selected']},{'id':uuid.uuid4().hex,'start_frame':f,'end_frame':b,'selected':x['selected']}]
+        elif edit.action=='boundary':
+            if i==len(scenes)-1: raise ValueError('Cannot move final boundary')
+            y=scenes[i+1];f=edit.frame
+            if f is None or not a<f<y['end_frame']: raise ValueError('Boundary must be inside adjacent pair')
+            x['end_frame']=f;y['start_frame']=f
+            x['id']=uuid.uuid4().hex;y['id']=uuid.uuid4().hex
+            x.pop('analysis',None);y.pop('analysis',None);x.pop('target',None);y.pop('target',None)
+        elif edit.action=='merge':
+            if i==len(scenes)-1: raise ValueError('No next scene')
+            y=scenes[i+1]
+            scenes[i:i+2]=[{'id':uuid.uuid4().hex,'start_frame':a,'end_frame':y['end_frame'],'selected':x['selected'] or y['selected']}]
+        else: raise ValueError('Unknown action')
+        for scene in scenes:
+            if not eligible(scene):scene['selected']=False
+        return save_timeline(pid,t)
+    except HTTPException: raise
+    except Exception as e: raise HTTPException(400,str(e))
+    finally: lock.release()
+@app.get('/projects/{pid}/thumb/{sid}')
+def thumbnail(pid:str,sid:str):
+    require_private();t=read_timeline(pid)
+    scene=next((x for x in (t or {}).get('scenes',[]) if x['id']==sid),None)
+    if not scene: raise HTTPException(404)
+    frame=(scene['start_frame']+scene['end_frame']-1)//2
+    p=scene_dir(pid)/(f'{frame}.jpg')
+    archived=project_path(pid)/'thumbnails'/p.name
+    if not p.exists() and archived.is_file():shutil.copyfile(archived,p)
+    if not p.exists():
+        if not lock.acquire(False): raise HTTPException(409,'Try again when processing stops')
+        try:
+            video=restore_asset(pid,read_project(pid)['assets']['video'])
+            tmp=p.with_name(uuid.uuid4().hex+'.jpg')
+            subprocess.run(['ffmpeg','-hide_banner','-loglevel','error','-y','-i',str(video),'-vf',f'select=eq(n\\,{frame}),scale=320:-2','-frames:v','1',str(tmp)],check=True,timeout=300)
+            if not tmp.is_file(): raise ValueError('Thumbnail missing')
+            tmp.replace(p)
+        finally: lock.release()
+    return FileResponse(p,media_type='image/jpeg')
+
+
+def probe_video(p):
+    return json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=codec_name,pix_fmt,width,height','-of','json',str(p)],text=True,timeout=30))['streams'][0]
+def playback_codec(p):
+    info=probe_video(p)
+    return ['-c:v','copy'] if info.get('codec_name')=='h264' and info.get('pix_fmt')=='yuv420p' else ['-c:v','libx264','-preset','fast','-crf','17','-pix_fmt','yuv420p']
+
+def process_sample(jid,d,src,aud,project_song,pm,project_id,scene_id,timeline_revision,scene_bounds,start,length,offload,separate,steps,output_audio):
+    try:
+        state['stage']='Preparing aligned sample'
+        v=d/'source.mp4'; a=d/'driving.wav'; mix=d/'mix.wav'; original=d/'original.mp4'
+        playback_source=(project_song or src) if output_audio=='original' else aud
+        video_seconds=stream_duration(src,'v'); audio_seconds=stream_duration(aud,'a'); mix_seconds=stream_duration(playback_source,'a')
+        effective=effective_duration(length,start,video_seconds,audio_seconds,mix_seconds)
+        log(f'Requested: {length:.3f}s | Video: {video_seconds:.3f}s | Vocals: {audio_seconds:.3f}s | Effective duration: {effective:.3f}s (25 FPS)')
+        state['effective_duration']=effective
+        run('ffmpeg','-y','-ss',start,'-i',src,'-t',effective,'-an','-vf','fps=25','-c:v','libx264','-pix_fmt','yuv420p',v)
+        # Keep full-quality selected playback audio separate from 16 kHz inference input.
+        run('ffmpeg','-y','-ss',start,'-i',playback_source,'-t',effective,'-map','0:a:0','-vn','-c:a','pcm_f32le',mix)
+        if separate and (aud==src or (project_id and 'vocals' not in pm['assets'])):
+            state['stage']='Separating vocals (Demucs CPU)'
+            separation_input=d/'separation-input.wav'
+            run('ffmpeg','-y','-ss',start,'-i',aud,'-t',effective,'-vn','-ar','44100','-ac','2',separation_input)
+            run(sys.executable,'-u','-m','demucs','--device','cpu','--two-stems','vocals','-o',d/'stems',separation_input)
+            stem=d/'stems/htdemucs/separation-input/vocals.wav'
+            if not stem.is_file(): raise RuntimeError('Demucs vocals output missing')
+            run('ffmpeg','-y','-i',stem,'-ac','1','-ar','16000',a)
+        else:
+            run('ffmpeg','-y','-ss',start,'-i',aud,'-t',effective,'-vn','-ac','1','-ar','16000',a)
+        # Recheck decoded media. Shorten to common complete frames, never pad or stretch.
+        actual=min(duration(v),duration(a),duration(mix),effective)
+        final_frames=__import__('math').floor(actual*25+1e-7)
+        if final_frames<1: raise ValueError('No common complete video frame after decoding')
+        effective=final_frames/25
+        for p in (v,a,mix):
+            if abs(duration(p)-effective)>0.001:
+                tmp=p.with_name('trimmed-'+p.name)
+                if p==v:
+                    run('ffmpeg','-y','-i',p,'-frames:v',final_frames,'-an','-c:v','libx264','-pix_fmt','yuv420p',tmp)
+                else:
+                    run('ffmpeg','-y','-i',p,'-t',f'{effective:.6f}', '-c:a',('pcm_f32le' if p==mix else 'pcm_s16le'),tmp)
+                tmp.replace(p)
+        if abs(duration(v)-duration(a))>0.001: raise ValueError('Decoded audio/video alignment failed')
+        state['effective_duration']=effective
+        log(f'Final common processing duration: {effective:.3f}s; no padding or stretching')
+        playback=a if output_audio=='driving' else mix
+        log(f'Output audio: {output_audio}; playback source: '+('processed driving vocals' if output_audio=='driving' else ('uploaded target audio' if playback_source!=src else 'source video audio')))
+        run('ffmpeg','-y','-i',v,'-i',playback,'-map','0:v','-map','1:a','-c:v','copy','-c:a','aac','-b:a','320k','-movflags','+faststart',original)
+        state['files']=['original.mp4']
+        state['stage']='Verifying target face in every frame'
+        model_video,target_boxes=make_target_crop(project_id,scene_id,v,d) if project_id else (v,None)
+        state['stage']='TBDub Student inference'
+        out=d/'model-output'; out.mkdir()
+        cmd=[PY,'-u','inference.py','--video',model_video,'--audio',a,'--inference-mode','student','--checkpoint-dir',W,'--num-student-steps',steps,'--sigma-shift','1.0','--motion-from-latents','--seed','42','--output-dir',out,'--save-comparison','--preprocess-report',out/'face_detection.json']
+        if target_boxes is not None: cmd.append('--cropped-input')
+        if offload: cmd.append('--cpu-offload')
+        t=time.monotonic(); run(*cmd,cwd=REPO); inference_seconds=time.monotonic()-t
+        results=sorted(out.rglob('*.mp4'))
+        if not results: raise RuntimeError('No output MP4 generated')
+        if target_boxes is not None:
+            candidates=[p for p in results if p.stem.endswith('_tbdub')]
+            if len(candidates)!=1:raise RuntimeError('Cannot identify target crop output')
+            composite=d/'target-full.mp4';composite_target(v,candidates[0],target_boxes,composite);results=[composite]
+        state['stage']='Muxing results with selected output audio'
+        for i,f in enumerate(results):
+            name=f'result_{i+1:02d}_{f.stem}.mp4'
+            # Do not silently hide duration errors: results remain available with a warning.
+            delta=abs(duration(f)-duration(v))
+            if delta>0.08: log(f'WARNING: {f.name} differs in duration by {delta:.3f}s; review before use.')
+            run('ffmpeg','-y','-i',f,'-i',playback,'-map','0:v:0','-map','1:a:0',*playback_codec(f),'-c:a','aac','-b:a','320k','-movflags','+faststart',d/name)
+            state['files'].append(name)
+        state['stage']='Saving verified results to archive'
+        dest=ROOT/'results'/jid; dest.mkdir(parents=True,exist_ok=False)
+        for name in state['files']: copy_checked(d/name,dest/name)
+        copy_checked(d/'job.log',dest/'job.log')
+        if (d/'target-track.json').is_file():copy_checked(d/'target-track.json',dest/'target-track.json')
+        report=out/'face_detection.json'
+        if report.is_file(): copy_checked(report,dest/report.name)
+        record={'target_id':json.loads((d/'target-track.json').read_text())['target_id'] if (d/'target-track.json').is_file() else None,'scene_bounds':scene_bounds,'scene_id':scene_id or None,'timeline_revision':timeline_revision or None,'project_id':project_id or None,'created':time.time(),'start':start,'requested_duration':length,'duration':effective,'steps':steps,'cpu_offload':offload,'inference_seconds':inference_seconds,'input_sha256':sha(v),'driving_sha256':sha(a),'output_audio':output_audio,'playback_sha256':sha(playback),'outputs':{name:sha(dest/name) for name in state['files']}}
+        tmp=dest/'complete.partial'; tmp.write_text(json.dumps(record,indent=2)); tmp.replace(dest/'complete.json')
+        state['archive_path']=str(dest)
+        state['file_sizes']={name:(d/name).stat().st_size for name in state['files']}
+        log(f'Inference: {inference_seconds:.1f}s | Saved: {dest}')
+        state.update(status='complete',stage='Review results')
+        return record
+    except InterruptedError as e:
+        log(str(e)); state.update(status='cancelled',stage='Cancelled'); raise
+    except Exception as e:
+        log(repr(e)); state.update(status='failed',stage='Error; see live log'); raise
+    finally:
+        state['elapsed']=time.monotonic()-state['started']
+
+
+@app.post('/start')
+async def start(video:UploadFile|None=File(None),vocals:UploadFile|None=File(None),video_path:str=Form(''),vocals_path:str=Form(''),start:float=Form(0),length:float=Form(6),offload:bool=Form(True),separate:bool=Form(True),steps:int=Form(2),output_audio:str=Form('target'),project_id:str=Form(''),scene_id:str=Form(''),timeline_revision:str=Form('')):
+    if scene_id and not project_id: raise HTTPException(400,'Scene requires a project')
+    if not (__import__('math').isfinite(start) and __import__('math').isfinite(length) and 0<=start and 0<length<=15 and steps in (2,4,8)): raise HTTPException(400,'Invalid start, duration or steps')
+    if output_audio not in ('target','original','driving'): raise HTTPException(400,'Invalid output audio selection')
+    if not lock.acquire(False): raise HTTPException(409,'Another job is active')
+    cancel.clear()
+    jid=uuid.uuid4().hex; d=JOBS/jid
+    try: d.mkdir()
+    except Exception:
+        lock.release();raise
+    if not password: public_jobs.add(jid)
+    state.update(status='running',stage='Receiving inputs',job_id=jid,started=time.monotonic(),elapsed=0,logs=[],files=[],effective_duration=None,archive_path=None,file_sizes={})
+    try:
+        project_song=None
+        if project_id:
+            require_private(); pm=read_project(project_id)
+            if scene_id:
+                tl=read_timeline(project_id)
+                if not tl or tl['revision']!=timeline_revision: raise ValueError('Timeline changed; reload scene')
+                scene=next((x for x in tl['scenes'] if x['id']==scene_id),None)
+                if not scene: raise ValueError('Scene no longer exists')
+                rate=tl['video']['fps_den']/tl['video']['fps_num']
+                start=scene['start_frame']*rate; length=(scene['end_frame']-scene['start_frame'])*rate
+                if length>15 or length<0.1: raise ValueError('Split scene into intervals between 0.1 and 15 seconds')
+            src=restore_asset(project_id,pm['assets']['video'])
+            project_song=restore_asset(project_id,pm['assets']['song']) if 'song' in pm['assets'] else src
+        elif video and video.filename:
+            src=d/'uploaded-video'; await upload_to(video,src)
+        elif video_path.strip():
+            src=safe_drive(video_path.strip())
+        else: raise ValueError('Upload a video or specify a Drive path')
+        if project_id:
+            aud=restore_asset(project_id,pm['assets']['vocals']) if 'vocals' in pm['assets'] else project_song
+        elif vocals and vocals.filename:
+            aud=d/'uploaded-vocals'; await upload_to(vocals,aud)
+        elif vocals_path.strip(): aud=safe_drive(vocals_path.strip())
+        else: aud=src
+    except Exception as e:
+        state.update(status='failed',stage='Input error')
+        try: log(str(e))
+        finally: lock.release()
+        raise HTTPException(400,str(e))
+    def worker():
+        try:
+            process_sample(jid,d,src,aud,project_song,pm if project_id else {},project_id,scene_id,timeline_revision,{'start_frame':scene['start_frame'],'end_frame':scene['end_frame']} if project_id and scene_id else None,start,length,offload,separate,steps,output_audio)
+        except Exception:
+            pass # process_sample has already logged the failure.
+        finally:
+            lock.release()
+    threading.Thread(target=worker,daemon=True).start()
+    return {'job_id':jid}
+
+# One sequential GPU worker. Queue snapshots live on Drive; no background promise across VM shutdown.
+batch_state={'active':False,'project_id':None,'queue_id':None,'items':[]}
+def queue_path(pid):
+    return project_path(pid)/'queue.json'
+def read_queue(pid):
+    p=queue_path(pid)
+    if not p.is_file(): return None
+    q=json.loads(p.read_text())
+    # Recover interrupted state only while holding the global operation lock.
+    return q
+def save_queue(pid,q):
+    atomic_json(queue_path(pid),q)
+def recover_queue(pid,q):
+    if not q: return q
+    changed=False
+    for item in q['items']:
+        if item['status']=='processing':
+            jid=item.get('job_id')
+            p=ROOT/'results'/jid/'complete.json' if jid else None
+            if p and p.is_file():
+                try:
+                    m=json.loads(p.read_text())
+                    if m.get('project_id')==pid and m.get('scene_id')==item['scene_id'] and m.get('scene_bounds')==item['bounds'] and all(sha(p.parent/name)==digest for name,digest in m['outputs'].items()):
+                        item['status']='complete';changed=True;continue
+                except Exception: pass
+            item['status']='interrupted';changed=True
+    if changed: save_queue(pid,q)
+    return q
+@app.get('/projects/{pid}/queue')
+def get_queue(pid:str):
+    require_private()
+    q=read_queue(pid)
+    if lock.acquire(False):
+        try: q=recover_queue(pid,q)
+        finally: lock.release()
+    return {'queue':q,'active':batch_state['active'] and batch_state['project_id']==pid}
+class QueueRequest(BaseModel):
+    revision:str
+    steps:int=2
+    offload:bool=True
+    separate:bool=True
+    output_audio:str='original'
+    mode:str='selected'
+    scene_id:str|None=None
+@app.post('/projects/{pid}/queue/start')
+def start_queue(pid:str,req:QueueRequest):
+    require_private()
+    if req.steps not in (2,4,8) or req.output_audio not in ('target','original','driving') or req.mode not in ('selected','resume','scene'): raise HTTPException(400,'Invalid queue settings')
+    if not lock.acquire(False): raise HTTPException(409,'Another operation is active')
+    try:
+        pm=read_project(pid);tl=read_timeline(pid)
+        if not tl or req.revision!=tl['revision']: raise ValueError('Timeline changed; reload')
+        old=recover_queue(pid,read_queue(pid))
+        rate=tl['video']['fps_den']/tl['video']['fps_num']
+        scenes={x['id']:x for x in tl['scenes']}
+        if req.mode=='resume':
+            if not old: raise ValueError('No saved queue to resume')
+            q=old
+            for item in q['items']:
+                if item['status'] in ('pending','failed','cancelled','interrupted'):
+                    scene=scenes.get(item['scene_id'])
+                    if not scene or any(scene[k]!=item['bounds'][k] for k in ('start_frame','end_frame')):
+                        raise ValueError('Scene boundaries changed; create a new queue')
+                    item['status']='pending';item['error']=None
+            q['revision']=tl['revision']
+        else:
+            chosen=[x for x in tl['scenes'] if (x['id']==req.scene_id if req.mode=='scene' else x['selected'])]
+            if not chosen: raise ValueError('Select at least one scene')
+            items=[]
+            for x in chosen:
+                seconds=(x['end_frame']-x['start_frame'])*rate
+                if not 0.1<=seconds<=15: raise ValueError('Split selected scenes to intervals of 0.1–15 seconds')
+                items.append({'scene_id':x['id'],'bounds':{k:x[k] for k in ('start_frame','end_frame')},'status':'pending','job_id':None,'error':None})
+            q={'id':uuid.uuid4().hex,'project_id':pid,'revision':tl['revision'],'created':time.time(),'settings':{'steps':req.steps,'offload':req.offload,'separate':req.separate,'output_audio':req.output_audio},'items':items}
+        target=read_target(pid);target_id=target['id'] if target else None
+        if req.mode=='resume' and q.get('target_id')!=target_id:raise ValueError('Reference changed; start a new queue')
+        q['target_id']=target_id
+        if target:
+            for item in q['items']:
+                if item['status']=='pending':
+                    annotation=scenes.get(item['scene_id'],{}).get('target',{})
+                    if annotation.get('id')!=target['id'] or annotation.get('label')!='target':raise ValueError('Choose only confidently annotated target scenes')
+        if not any(x['status']=='pending' for x in q['items']): raise ValueError('No unfinished scenes')
+        if old and req.mode!='resume':
+            history=project_path(pid)/'queue-history';history.mkdir(exist_ok=True)
+            atomic_json(history/(old['id']+'.json'),old)
+        save_queue(pid,q)
+        cancel.clear()
+        batch_state.update(active=True,project_id=pid,queue_id=q['id'],items=q['items'])
+        state.update(status='running',stage='Restoring project assets',job_id=None,started=time.monotonic(),elapsed=0,logs=[],files=[],effective_duration=None)
+    except Exception as e:
+        lock.release();raise HTTPException(400,str(e))
+    def batch_worker():
+        try:
+            src=restore_asset(pid,pm['assets']['video'])
+            song=restore_asset(pid,pm['assets']['song']) if 'song' in pm['assets'] else src
+            aud=restore_asset(pid,pm['assets']['vocals']) if 'vocals' in pm['assets'] else song
+            for item in q['items']:
+                if cancel.is_set(): break
+                if item['status']!='pending': continue
+                jid=uuid.uuid4().hex;d=JOBS/jid;d.mkdir()
+                item.update(status='processing',job_id=jid,error=None);save_queue(pid,q)
+                state.update(status='running',stage='Starting queued scene',job_id=jid,started=time.monotonic(),elapsed=0,logs=[],files=[],effective_duration=None)
+                bounds=item['bounds']
+                try:
+                    process_sample(jid,d,src,aud,song,pm,pid,item['scene_id'],q['revision'],bounds,bounds['start_frame']*rate,(bounds['end_frame']-bounds['start_frame'])*rate,**q['settings'])
+                    item['status']='complete'
+                except InterruptedError as e:
+                    item.update(status='cancelled',error=str(e))
+                except Exception as e:
+                    item.update(status='failed',error=str(e))
+                save_queue(pid,q)
+            state.update(status='cancelled' if cancel.is_set() else 'complete',stage='Queue stopped; pending scenes saved' if cancel.is_set() else 'Queue finished; inspect per-scene results')
+        except Exception as e:
+            log(repr(e));state.update(status='failed',stage='Queue failed; resume saved queue')
+        finally:
+            batch_state.update(active=False)
+            lock.release()
+    threading.Thread(target=batch_worker,daemon=True).start()
+    return {'queue_id':q['id'],'count':len(q['items'])}
+
+
+def approvals_path(pid): return project_path(pid)/'approvals.json'
+def read_approvals(pid):
+    p=approvals_path(pid)
+    return json.loads(p.read_text()) if p.is_file() else {}
+def result_record(pid,jid,name):
+    if not __import__('re').fullmatch('[a-f0-9]{32}',jid) or Path(name).name!=name or not name.startswith('result_') or not name.endswith('.mp4'): raise ValueError('Invalid result')
+    p=ROOT/'results'/jid
+    m=json.loads((p/'complete.json').read_text())
+    if m.get('project_id')!=pid or name not in m['outputs']: raise ValueError('Result does not belong to project')
+    if sha(p/name)!=m['outputs'][name]: raise ValueError('Result integrity mismatch')
+    return m,p/name
+def check_candidate(pid,t,scene,jid,name):
+    m,p=result_record(pid,jid,name)
+    bounds={k:scene[k] for k in ('start_frame','end_frame')}
+    reference=read_target(pid)
+    if m.get('target_id')!=(reference['id'] if reference else None):raise ValueError('Result belongs to a different target reference; process this scene again')
+    if m.get('scene_id')!=scene['id'] or m.get('scene_bounds')!=bounds: raise ValueError('Result is stale or not linked to this scene')
+    if 'comparison' in name.lower() or 'compare' in name.lower(): raise ValueError('Comparison videos cannot replace a scene')
+    info=video_info(p);v=t['video']
+    if (info['width'],info['height'])!=(v['width'],v['height']): raise ValueError('Result resolution differs from source; select the full-frame output')
+    target=(bounds['end_frame']-bounds['start_frame'])*v['fps_den']/v['fps_num']
+    actual=info['frames']*info['fps_den']/info['fps_num']
+    if abs(actual-target)>max(1/25,v['fps_den']/v['fps_num'])+1e-5: raise ValueError('Result does not cover the full scene')
+    return m,p,info
+class Approval(BaseModel):
+    revision:str
+    scene_id:str
+    job_id:str|None=None
+    name:str|None=None
+@app.get('/projects/{pid}/approvals')
+def approvals(pid:str):
+    require_private()
+    t=read_timeline(pid)
+    saved=read_approvals(pid)
+    reference=read_target(pid);target_id=reference['id'] if reference else None
+    return {x['id']:saved[x['id']] for x in (t or {}).get('scenes',[]) if x['id'] in saved and saved[x['id']].get('target_id')==target_id and saved[x['id']]['bounds']=={k:x[k] for k in ('start_frame','end_frame')}}
+@app.post('/projects/{pid}/approve')
+def approve(pid:str,req:Approval):
+    require_private()
+    if not lock.acquire(False): raise HTTPException(409,'Another operation is active')
+    try:
+        t=read_timeline(pid)
+        if not t or t['revision']!=req.revision: raise ValueError('Timeline changed; reload')
+        x=next((x for x in t['scenes'] if x['id']==req.scene_id),None)
+        if not x: raise ValueError('Unknown scene')
+        saved=read_approvals(pid)
+        if req.job_id is None:
+            saved.pop(x['id'],None)
+        else:
+            m,p,info=check_candidate(pid,t,x,req.job_id,req.name or '')
+            saved[x['id']]={'target_id':m.get('target_id'),'job_id':req.job_id,'name':req.name,'bounds':{k:x[k] for k in ('start_frame','end_frame')},'sha256':m['outputs'][req.name]}
+        atomic_json(approvals_path(pid),saved)
+        return saved
+    except Exception as e: raise HTTPException(400,str(e))
+    finally: lock.release()
+export_state={'status':'idle','project_id':None,'id':None,'stage':'Ready','done':0,'total':0,'error':None}
+def export_index(pid):
+    root=project_path(pid)/'exports'
+    items=[]
+    for p in root.glob('*/complete.json'):
+        try: items.append(json.loads(p.read_text()))
+        except Exception: continue
+    return sorted(items,key=lambda x:x['created'],reverse=True)
+@app.get('/projects/{pid}/exports')
+def exports(pid:str):
+    require_private()
+    return {'state':dict(export_state) if export_state['project_id']==pid else {'status':'idle'},'files':export_index(pid)}
+@app.get('/projects/{pid}/exports/{eid}')
+def download_export(pid:str,eid:str,delivery:bool=False):
+    require_private()
+    if not __import__('re').fullmatch('[a-f0-9]{32}',eid): raise HTTPException(404)
+    p=project_path(pid)/'exports'/eid
+    if not (p/'complete.json').is_file(): raise HTTPException(404)
+    name='delivery.mp4' if delivery else 'master.mkv'
+    local=LOCAL_PROJECTS/pid/'exports'/eid/name
+    f=local if local.is_file() else p/name
+    if not f.is_file(): raise HTTPException(404)
+    return FileResponse(f,media_type='video/mp4' if delivery else 'video/x-matroska',filename=name)
+
+def decoded_audio_duration(p):
+    # Container duration cannot prove that the audio stream itself reaches the end.
+    info=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','a:0','-show_entries','stream=sample_rate:frame=nb_samples','-of','json',str(p)],text=True,timeout=600))
+    rate=int(info['streams'][0]['sample_rate'])
+    return sum(int(x.get('nb_samples',0)) for x in info.get('frames',[]))/rate
+def frame_hashes(p):
+    data=subprocess.check_output(['ffmpeg','-hide_banner','-loglevel','error','-i',str(p),'-map','0:v:0','-f','framemd5','-'],text=True,timeout=1800)
+    return [line.rsplit(',',1)[1].strip() for line in data.splitlines() if line and not line.startswith('#')]
+def verify_original_frames(source,master,t,approved_ids):
+    before,after=frame_hashes(source),frame_hashes(master)
+    if len(before)!=t['video']['frames'] or len(after)!=len(before): raise ValueError('Decoded frame count differs')
+    count=0
+    for x in t['scenes']:
+        if x['id'] in approved_ids: continue
+        a,b=x['start_frame'],x['end_frame']
+        if before[a:b]!=after[a:b]: raise ValueError(f'Untouched frames differ at scene {x["id"]}')
+        count+=b-a
+    return count
+
+class ExportRequest(BaseModel):
+    revision:str
+    allow_unapproved:bool=False
+    delivery_mp4:bool=True
+@app.post('/projects/{pid}/export')
+def export_project(pid:str,req:ExportRequest):
+    require_private()
+    if not lock.acquire(False): raise HTTPException(409,'Another operation is active')
+    try:
+        t=read_timeline(pid);pm=read_project(pid)
+        if not t or t['revision']!=req.revision: raise ValueError('Timeline changed; reload')
+        approved=read_approvals(pid)
+        missing=[x['id'] for x in t['scenes'] if x['selected'] and (x['id'] not in approved or approved[x['id']]['bounds']!={k:x[k] for k in ('start_frame','end_frame')})]
+        if missing and not req.allow_unapproved: raise ValueError(f'{len(missing)} selected scenes have no approved result. Approve them or explicitly allow original fallback.')
+        eid=uuid.uuid4().hex;work=LOCAL_PROJECTS/pid/'exports'/eid;work.mkdir(parents=True)
+        cancel.clear()
+        export_state.update(status='running',project_id=pid,id=eid,stage='Preparing source',done=0,total=len(t['scenes']),error=None)
+        state.update(status='running',stage='Exporting lossless master',job_id=None,started=time.monotonic(),elapsed=0,logs=[],files=[],effective_duration=None)
+    except Exception as e:
+        lock.release();raise HTTPException(400,str(e))
+    def export_worker():
+        try:
+            src=restore_asset(pid,pm['assets']['video'])
+            song=restore_asset(pid,pm['assets']['song']) if 'song' in pm['assets'] else src
+            v=t['video'];fps=f"{v['fps_num']}/{v['fps_den']}";total=v['frames']*v['fps_den']/v['fps_num']
+            if decoded_audio_duration(song)+0.001<total: raise ValueError('Master song is shorter than video; export will not silently pad or shorten it')
+            # Keep source pixel format where FFV1 supports it. Reject color-format changes in final verification.
+            meta=json.loads(subprocess.check_output(['ffprobe','-v','error','-select_streams','v:0','-show_entries','stream=pix_fmt,color_range,color_space,color_transfer,color_primaries','-of','json',str(src)],text=True))['streams'][0]
+            pix=meta['pix_fmt']
+            color=[]
+            for key,flag in [('color_range','-color_range'),('color_space','-colorspace'),('color_transfer','-color_trc'),('color_primaries','-color_primaries')]:
+                if meta.get(key) not in (None,'unknown','unspecified'): color += [flag,meta[key]]
+            segments=[]; used=[]
+            for i,x in enumerate(t['scenes']):
+                if cancel.is_set(): raise InterruptedError('Export cancelled')
+                a,b=x['start_frame'],x['end_frame'];count=b-a
+                export_state['stage']=f'Rendering scene {i+1}/{len(t["scenes"])}'
+                p=work/f'scene-{i:06d}.mkv'
+                chosen=approved.get(x['id'])
+                if chosen:
+                    m,f,info=check_candidate(pid,t,x,chosen['job_id'],chosen['name'])
+                    if m['outputs'][chosen['name']]!=chosen['sha256']: raise ValueError('Approval checksum changed')
+                    # Only timestamp-based rate conversion and at most one frame of tail fill.
+                    vf=f'fps={fps},tpad=stop_mode=clone:stop_duration={v["fps_den"]/v["fps_num"]},trim=end_frame={count},setpts=N/({fps}*TB)'
+                    inp=f
+                    used.append({'scene_id':x['id'],'job_id':chosen['job_id'],'name':chosen['name']})
+                else:
+                    inp=src;vf=f'trim=start_frame={a}:end_frame={b},setpts=N/({fps}*TB)'
+                # N/(num/den*TB) uses rational source FPS; explicit output rate retains CFR.
+                run('ffmpeg','-hide_banner','-loglevel','warning','-y','-i',inp,'-map','0:v:0','-an','-vf',vf,'-frames:v',count,'-r',fps,'-c:v','ffv1','-level','3','-pix_fmt',pix,*color,p)
+                got=video_info(p)
+                if got['frames']!=count or (got['width'],got['height'])!=(v['width'],v['height']): raise ValueError(f'Scene {i+1} frame validation failed')
+                segments.append(p);export_state['done']=i+1
+            # Decode concatenated lossless segments then assign one continuous frame clock.
+            manifest=work/'concat.txt'
+            manifest.write_text(''.join(f"file '{p.name}'\n" for p in segments))
+            master=work/'master.mkv'
+            export_state['stage']='Muxing continuous master song'
+            run('ffmpeg','-hide_banner','-loglevel','warning','-y','-f','concat','-safe','1','-i',manifest,'-i',song,'-map','0:v:0','-map','1:a:0','-vf',f'setpts=N/({fps}*TB)','-r',fps,'-frames:v',v['frames'],'-c:v','ffv1','-level','3','-pix_fmt',pix,*color,'-af',f'atrim=duration={total:.9f},asetpts=PTS-STARTPTS','-c:a','flac',master)
+            got=video_info(master)
+            if any(got[k]!=v[k] for k in ('frames','width','height','fps_num','fps_den')): raise ValueError('Final master frame count, dimensions or FPS mismatch')
+            if abs(decoded_audio_duration(master)-total)>0.05: raise ValueError('Final master audio duration mismatch')
+            if probe_video(master)['pix_fmt']!=pix: raise ValueError('Master pixel format changed')
+            export_state['stage']='Verifying untouched frame hashes'
+            unchanged=verify_original_frames(src,master,t,{x['scene_id'] for x in used})
+            dest=project_path(pid)/'exports'/eid;dest.mkdir(parents=True)
+            copy_checked(master,dest/'master.mkv')
+            record={'id':eid,'created':time.time(),'revision':t['revision'],'frames':v['frames'],'fps':fps,'duration':total,'width':v['width'],'height':v['height'],'bytes':master.stat().st_size,'sha256':sha(master),'approved':used,'original_scenes':len(t['scenes'])-len(used),'verified_original_frames':unchanged,'format':'FFV1 + FLAC / Matroska'}
+            if req.delivery_mp4:
+                export_state['stage']='Encoding publishing MP4'
+                delivery=work/'delivery.mp4'
+                run('ffmpeg','-hide_banner','-loglevel','warning','-y','-i',master,'-map','0:v:0','-map','0:a:0','-c:v','libx264','-preset','fast','-crf','18','-pix_fmt','yuv420p','-c:a','aac','-b:a','320k','-movflags','+faststart',delivery)
+                check=video_info(delivery)
+                if any(check[k]!=v[k] for k in ('frames','width','height','fps_num','fps_den')): raise ValueError('Delivery MP4 frame validation failed')
+                if abs(decoded_audio_duration(delivery)-total)>0.05: raise ValueError('Delivery audio duration mismatch')
+                copy_checked(delivery,dest/'delivery.mp4')
+                record['delivery']={'bytes':delivery.stat().st_size,'sha256':sha(delivery)}
+            atomic_json(dest/'complete.json',record)
+            for p in segments:p.unlink(missing_ok=True)
+            export_state.update(status='complete',stage='Verified master saved')
+            state.update(status='complete',stage='Verified master saved')
+        except InterruptedError as e:
+            export_state.update(status='cancelled',error=str(e));state.update(status='cancelled',stage='Export cancelled')
+        except Exception as e:
+            log(repr(e));export_state.update(status='failed',error=str(e));state.update(status='failed',stage='Export failed')
+        finally:
+            state['elapsed']=time.monotonic()-state['started'];lock.release()
+    threading.Thread(target=export_worker,daemon=True).start()
+    return {'id':eid}
+
+@app.post('/cancel')
+def stop():
+    cancel.set(); return {'requested':True}
+@app.get('/status')
+def status():
+    s=dict(state); s['logs']=list(state['logs']);
+    runtime_log=WORK/'runtime.log'
+    if runtime_log.is_file():
+        with runtime_log.open('rb') as f:
+            f.seek(max(0,runtime_log.stat().st_size-24000)); setup=f.read().decode(errors='replace').splitlines()[-100:]
+        s['logs']=setup+['--- Studio job console ---']+s['logs']
+    s['files']=list(state['files'])
+    if s.get('job_id'):
+        s['file_sizes']={name:(JOBS/s['job_id']/name).stat().st_size for name in s['files'] if (JOBS/s['job_id']/name).is_file()}
+    if not password: s.pop('archive_path',None)
+    s['batch_active']=batch_state['active']
+    s['batch_project_id']=batch_state['project_id']
+    if s['status']=='running': s['elapsed']=time.monotonic()-s['started']
+    try: s['gpu']=subprocess.check_output(['nvidia-smi','--query-gpu=name,memory.used,memory.total,utilization.gpu','--format=csv,noheader'],text=True,timeout=3).strip()
+    except Exception: s['gpu']='GPU telemetry unavailable'
+    return s
+@app.get('/media/{jid}/{name}')
+def media(jid:str,name:str,download:bool=False):
+    if not __import__('re').fullmatch('[a-f0-9]{32}',jid) or Path(name).name!=name or not name.endswith('.mp4'): raise HTTPException(404)
+    if not password and jid not in public_jobs: raise HTTPException(404)
+    p=JOBS/jid/name
+    if not p.is_file() and password: p=ROOT/'results'/jid/name
+    if not p.is_file(): raise HTTPException(404)
+    return FileResponse(p,media_type='video/mp4',filename=name if download else None)
+@app.get('/')
+def home(): return HTMLResponse(HTML)
+HTML=r"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>TBDub Studio</title><style>
+*{box-sizing:border-box}body{font:15px system-ui;background:#111722;color:#e4ebf6;margin:0}main{max-width:1180px;margin:32px auto;padding:0 20px}section{background:#1b2433;border:1px solid #354258;border-radius:12px;padding:20px;margin:16px 0}h1{font-size:29px}h2{font-size:18px}label{display:block;margin:10px 0}input,select,button{padding:9px;background:#101722;color:#e4ebf6;border:1px solid #52617b;border-radius:6px}input[type=text]{width:100%}button{background:#315c9b;cursor:pointer}button:disabled{opacity:.5}pre{height:300px;overflow:auto;background:#0b1019;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere}video{width:100%;max-height:420px;background:#000}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px}a{color:#a7c7ff}small{color:#b6c4d8}progress{width:100%}
+
+.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0}.toolbar label{margin:0}.scene-card{border:1px solid #354258;background:#141d2a;border-radius:10px;overflow:hidden;padding:0;min-width:0}.scene-card.selected{border:2px solid #6bd69b}.scene-card .body{padding:10px}.scene-card h3{margin:0 0 6px;font-size:15px}.scene-card img{width:100%;aspect-ratio:16/9;object-fit:contain;display:block;background:#0b1019;cursor:pointer}.scene-card .badge{font-size:12px;color:#b6c4d8}.scene-card label{margin:8px 0}.scene-card details{font-size:12px;margin-top:8px}.scene-card button{font-size:12px;padding:6px;margin:3px}.scene-card summary,summary{cursor:pointer;color:#a7c7ff}#scenes{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-top:12px}#sceneplayer{max-width:760px;margin:12px auto}#runqueue{background:#187b50;font-weight:bold}#timelinebar button{border-radius:3px} 
+</style></head><body><main><h1>Music Video Lip Sync Studio · TBDub</h1><section><h2>1. Open or import a project</h2><p>Enable password in cell 5 to create or reopen projects. Upload inputs once; process multiple intervals without re-uploading.</p><form id=pf><label>Project name <input name=name required maxlength=120></label><label>Full video <input name=video type=file accept='video/*'></label><label>Or video Drive path <input name=video_path type=text></label><label>Master song (optional) <input name=song type=file accept='audio/*'></label><label>Or song Drive path <input name=song_path type=text></label><label>Isolated vocals (optional) <input name=vocals type=file accept='audio/*'></label><label>Or vocals Drive path <input name=vocals_path type=text></label><fieldset><legend>Optional test copy (compress on your device before upload)</legend><label>Video maximum height <select name=test_height><option value=0>Original resolution</option><option value=360>360p</option><option value=480>480p</option><option value=720>720p</option><option value=1080>1080p</option></select></label><label>Test duration from start <select name=test_seconds><option value=0>Full video</option><option value=15>First 15 seconds</option><option value=30>First 30 seconds</option><option value=60>First 60 seconds</option></select></label><label>Test video bitrate <select name=test_bitrate><option value=0>Original / no local compression</option><option value=0.5>0.5 Mbps</option><option value=1>1 Mbps</option><option value=2 selected>2 Mbps</option><option value=4>4 Mbps</option></select></label><small>Choose a reduced resolution or duration to compress locally before uploading. For example, 30 seconds at 2 Mbps is about 8 MB plus overhead. Test copies use 25 fps browser capture, not frame-exact production footage. Original resolution + full duration uploads the original unchanged. Drive paths use server-side reduction.</small><p id=preflightinfo></p></fieldset><button>Create project</button></form><p id=pmsg></p><progress id=pprogress hidden style='width:100%'></progress><p id=pdetail></p><button id=pstop type=button hidden>Pause upload</button><label>Open project <select id=projects><option value=''>Quick test (no project)</option></select></label><div id=pinfo></div><details><summary>Previous processing results</summary><div id=history></div></details></section><section id=timelinepanel hidden><h2>2. Reference &amp; scene selection</h2><div id=targetpanel style="padding:14px;background:#141d2a;border-radius:8px;margin:12px 0"><h3>Target singer reference</h3><p id=targetstatus>Upload one clear portrait of the singer.</p><form id=targetform><label>Reference photo <input id=targetphoto name=photo type=file accept="image/jpeg,image/png,image/webp" required></label><button id=targetsubmit type=submit>Save photo &amp; analyze scenes</button></form><img id=targetpreview hidden alt="Saved reference photo" style="max-width:180px;max-height:180px;object-fit:contain;margin-top:8px"><p id=targetmessage aria-live=polite></p></div><p id=nextstep aria-live=polite>Upload the singer photo to begin.</p><button id=detect type=button>Detect scenes</button> <button id=redetect type=button>Detect again (replace boundaries)</button> <button id=reloadtimeline type=button>Refresh view</button><details><summary>Detection and editing options</summary><label>Cut sensitivity <select id=detectmode><option value=balanced>Balanced (music video)</option><option value=conservative>Fewer cuts</option><option value=sensitive>More cuts</option></select></label></details><progress id=analysisprogress hidden></progress><p id=tmsg></p><div class=toolbar><button id=selectsuggested type=button>Choose suggested</button><button id=selectall type=button>Select all eligible</button><button id=selectnone type=button>Clear selection</button><label><input id=onlysuggested type=checkbox> Show suggested only</label></div><div id=sceneplayer hidden><video id=sourceplayer controls playsinline preload=none></video><p id=previewlabel></p></div><div style='margin:12px 0'><button type=button id=runqueue>Process selected scenes</button> <button type=button id=resumequeue>Resume / retry unfinished queue</button> <button type=button id=cancelqueue>Stop queue</button></div><p id=qmsg></p><div id=qitems></div><div id=timelinebar style='display:flex;min-height:26px;overflow:hidden'></div><div id=scenes class=grid></div></section><section id=reviewpanel hidden><h2>3. Review results and export</h2><p>Approve only the full-frame result. Comparison videos cannot replace scenes. Original footage is retained for unapproved scenes.</p><button id=reloadreview type=button>Reload reviews</button><div id=reviewlist></div><label><input id=allowfallback type=checkbox> Allow selected but unapproved scenes to remain original</label><label><input id=deliverymp4 type=checkbox checked> Also create publishing MP4 (H.264 / AAC)</label><button id=exportmaster type=button>Export lossless master (MKV)</button><button id=stopexport type=button>Cancel export</button><p id=exportmsg></p><div id=exportfiles></div></section><p>Choose one 5–8 second singing shot with a clearly visible single face. Full video can be selected as input; only the chosen interval is processed.</p><section><details><summary>Advanced inference settings / quick test</summary><h2>Input and settings</h2><form id=f method="post" enctype="multipart/form-data" action="/start">
+<input type=hidden name=project_id id=projectid><input type=hidden name=scene_id id=sceneid><input type=hidden name=timeline_revision id=tlrev><p id=chosen></p><button type=button id=manual>Use manual interval</button><label>Video upload <input type=file name=video accept="video/*"></label><label>Or Google Drive path (protected mode only) <input type=text name=video_path placeholder="/content/drive/MyDrive/video.mp4"></label>
+<label>Target audio / isolated vocals (optional) <input type=file name=vocals accept="audio/*"></label><label>Or vocals Drive path (protected mode only) <input type=text name=vocals_path placeholder="/content/drive/MyDrive/vocals.wav"></label>
+<div class=grid><label>Start (seconds)<br><input type=number name=start value=0 min=0 step=0.01 required></label><label>Maximum duration (seconds; auto-shortened to fit audio)<br><input type=number name=length value=6 min=0.1 max=15 step=0.01 required></label><label>Student steps<br><select name=steps><option>2</option><option>4</option><option>8</option></select></label></div>
+<label>Output audio <select name=output_audio><option value=target selected>Uploaded target audio (default)</option><option value=original>Original video audio / project master song</option><option value=driving>Processed driving vocals</option></select></label><p><small>Original preview and generated results use the same selected playback audio for direct comparison. If no target is uploaded, the source video audio is used.</small></p><label><input type=checkbox name=offload checked> CPU offload (recommended for L4)</label><label><input type=checkbox name=separate checked> Separate vocals automatically if no vocal track supplied</label><button id=go disabled>Run sample</button> <button type=button id=stop>Cancel</button><p id=upload></p></form></details></section>
+<section><details open><summary>Processing status and diagnostics</summary><h2>Live console <button type="button" id="copylogs" style="float:right">Copy log</button></h2><div id=gpu></div><p id=status>Connecting…</p><pre id=logs>Connecting to backend console…</pre></details></section><section><h2>Original / processed previews</h2><p id=archivepath></p><div class=grid id=results></div></section><small>Final clips are experimental samples at 25 FPS, not a full-video master export.</small></main>
+<script>
+const $=id=>document.getElementById(id);let sig='',lastLog='',uploading=false,lastStatus='';
+$('f').onsubmit=e=>{e.preventDefault();let data=new FormData(e.target);for(const n of ['offload','separate'])data.set(n,e.target.elements[n].checked?'true':'false');let xhr=new XMLHttpRequest();xhr.open('POST','/start');uploading=true;$('go').disabled=true;xhr.upload.onprogress=e=>{$('upload').textContent=e.lengthComputable?'Uploading '+Math.round(e.loaded/e.total*100)+'%':'Uploading…'};xhr.onload=()=>{uploading=false;$('upload').textContent=xhr.status===200?'Job submitted':xhr.responseText};xhr.onerror=()=>{uploading=false;$('upload').textContent='Connection failed; for large videos use Drive path.'};xhr.send(data)};
+$('stop').onclick=()=>fetch('/cancel',{method:'POST'});
+$('copylogs').onclick=async()=>{const text=$('logs').textContent;try{await navigator.clipboard.writeText(text)}catch(e){const t=document.createElement('textarea');t.value=text;document.body.append(t);t.select();const ok=document.execCommand('copy');t.remove();if(!ok){$('copylogs').textContent='Copy failed';return}}$('copylogs').textContent='Copied';setTimeout(()=>$('copylogs').textContent='Copy log',1500)};
+async function refresh(){try{let r=await fetch('/status'),s=await r.json();$('gpu').textContent=s.gpu;$('status').textContent=s.status+' | '+s.stage+' | '+Math.round(s.elapsed)+'s elapsed'+(s.effective_duration!=null?' | Clip: '+s.effective_duration.toFixed(2)+'s':'');$('go').disabled=uploading||s.status==='running'||s.batch_active;$('stop').disabled=s.status!=='running'&&!s.batch_active;let l=s.logs.join('\n');if(l!==lastLog){$('logs').textContent=l;$('logs').scrollTop=$('logs').scrollHeight;lastLog=l}if(s.status==='complete'&&lastStatus!=='complete'&&$('projectid').value){selectProject();loadReview()}lastStatus=s.status;$('archivepath').textContent=s.archive_path?'Drive copy: '+s.archive_path:'';let k=JSON.stringify([s.job_id,s.files,s.file_sizes]);if(k!==sig){$('results').replaceChildren();for(const name of s.files){let div=document.createElement('div'),h=document.createElement('h3'),v=document.createElement('video'),a=document.createElement('a');h.textContent=name;v.controls=true;v.preload='none';v.src='/media/'+s.job_id+'/'+encodeURIComponent(name);a.href=v.src+'?download=true';a.download=name;a.textContent='Download'+(s.file_sizes?.[name]?' · '+(s.file_sizes[name]/1048576).toFixed(1)+' MB':'');div.append(h,v,a);$('results').append(div)}sig=k;if(s.status==='complete'&&$('projectid').value)selectProject()}}catch(e){$('status').textContent='Connection lost; retrying…'}}
+
+async function loadProjects(selectId=''){try{let r=await fetch('/projects');if(!r.ok){$('pmsg').textContent='Persistent projects require password protection.';return}let items=await r.json();$('projects').replaceChildren(new Option('Quick test (no project)',''));for(const p of items){$('projects').add(new Option(p.name,p.id));}if(selectId)$('projects').value=selectId;await selectProject();await loadTimeline();await loadQueue();await loadReview()}catch(e){$('pmsg').textContent=String(e)}}
+async function selectProject(){let id=$('projects').value;$('projectid').value=id;$('pinfo').textContent=id?'Project selected. Sample uses saved inputs. Select start and maximum duration below.':'Quick test uses uploaded files.';$('history').replaceChildren();if(!id)return;let r=await fetch('/projects/'+id+'/results');if(!r.ok)return;for(const m of await r.json()){let row=document.createElement('p');row.textContent='Start '+m.start+'s | Duration '+m.duration+'s | ';for(const name of Object.keys(m.outputs)){let a=document.createElement('a');a.href='/media/'+m.job_id+'/'+encodeURIComponent(name);a.download=name;a.textContent=name+' ';row.append(a)}$('history').append(row)}}
+
+let timelineData=null;
+
+let reviewToken=0;
+async function loadReview(){const pid=$('projectid').value,token=++reviewToken;$('reviewpanel').hidden=!pid;if(!pid)return;try{const [rr,aa]=await Promise.all([fetch('/projects/'+pid+'/results'),fetch('/projects/'+pid+'/approvals')]);if(!rr.ok||!aa.ok)throw Error('Cannot load reviews');const results=await rr.json(),approved=await aa.json();if(token!==reviewToken||pid!==$('projectid').value)return;let root=$('reviewlist');root.replaceChildren();if(!timelineData){root.textContent='Load timeline first';return}for(const [i,x] of timelineData.scenes.entries()){let candidates=results.filter(m=>m.scene_id===x.id&&(!configuredTarget||m.target_id===activeTargetId));if(!x.selected&&!candidates.length&&!approved[x.id])continue;let box=document.createElement('div');box.style.cssText='border-top:1px solid #52617b;padding:12px 0';let h=document.createElement('h3');h.textContent='Scene '+(i+1)+' | '+(approved[x.id]?'Approved':'Not approved');box.append(h);let choice=document.createElement('select');choice.add(new Option('Choose a result',''));for(const m of candidates)for(const name of Object.keys(m.outputs)){if(!name.startsWith('result_')||/compar(e|ison)/i.test(name))continue;choice.add(new Option(new Date(m.created*1000).toLocaleString()+' · '+name,JSON.stringify([m.job_id,name])))}if(approved[x.id])choice.value=JSON.stringify([approved[x.id].job_id,approved[x.id].name]);let previews=document.createElement('div');previews.className='grid';let play=document.createElement('button');play.textContent='Compare';play.onclick=()=>{if(!choice.value)return;let [jid,name]=JSON.parse(choice.value);previews.replaceChildren();let videos=[];for(const f of ['original.mp4',name]){let v=document.createElement('video');v.controls=true;v.preload='none';v.src='/media/'+jid+'/'+encodeURIComponent(f);videos.push(v);previews.append(v)}videos[0].muted=true;let sync=document.createElement('button');sync.textContent='Play both from start';sync.onclick=()=>{for(const v of videos){v.currentTime=0;v.play().catch(()=>{})}};previews.append(sync)};let approve=document.createElement('button');approve.textContent='Approve';approve.onclick=()=>{if(choice.value){let [jid,name]=JSON.parse(choice.value);setApproval(x.id,jid,name)}};let original=document.createElement('button');original.textContent='Use original / revoke approval';original.onclick=()=>setApproval(x.id,null,null);box.append(choice,play,approve,original,previews);root.append(box)}}catch(e){$('exportmsg').textContent=String(e)}}
+async function setApproval(scene_id,job_id,name){try{let r=await fetch('/projects/'+$('projectid').value+'/approve',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:timelineData.revision,scene_id,job_id,name})});let m=await r.json();if(!r.ok)throw Error(m.detail);await loadReview()}catch(e){$('exportmsg').textContent=String(e)}}
+async function pollExports(){let pid=$('projectid').value;if(!pid)return;try{let r=await fetch('/projects/'+pid+'/exports');if(!r.ok)return;let data=await r.json();if(pid!==$('projectid').value)return;let e=data.state;$('exportmaster').disabled=e.status==='running'||!timelineData;$('stopexport').disabled=e.status!=='running';if(e.status!=='idle')$('exportmsg').textContent=e.status+' | '+e.stage+(e.total?' | '+e.done+'/'+e.total:'')+(e.error?' | '+e.error:'');$('exportfiles').replaceChildren();for(const f of data.files){let a=document.createElement('a');a.href='/projects/'+pid+'/exports/'+f.id;a.textContent='Download master · '+(f.bytes/1048576).toFixed(1)+' MB · '+f.frames+' frames';let p=document.createElement('p');p.append(a);if(f.delivery){let b=document.createElement('a');b.href=a.href+'?delivery=true';b.textContent=' | Download MP4 · '+(f.delivery.bytes/1048576).toFixed(1)+' MB';p.append(b)}let d=document.createElement('small');d.textContent=' | Drive: exports/'+f.id;p.append(d);$('exportfiles').append(p)}}catch(e){}}
+$('reloadreview').onclick=loadReview;
+$('exportmaster').onclick=async()=>{if(!timelineData)return;try{let r=await fetch('/projects/'+$('projectid').value+'/export',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:timelineData.revision,allow_unapproved:$('allowfallback').checked,delivery_mp4:$('deliverymp4').checked})});let x=await r.json();if(!r.ok)throw Error(x.detail);await pollExports()}catch(e){$('exportmsg').textContent=String(e)}};
+$('stopexport').onclick=()=>fetch('/cancel',{method:'POST'});
+setInterval(pollExports,3000);
+
+
+let queueData=null,queueBusy=false,queueSig='';
+async function loadQueue(){const id=$('projectid').value;if(!id){queueData=null;$('qitems').replaceChildren();return}try{let r=await fetch('/projects/'+id+'/queue');if(!r.ok)return;let data=await r.json();if(id!==$('projectid').value)return;queueData=data;updateSceneStatus();let q=data.queue;let sig=JSON.stringify(data);$('runqueue').disabled=queueBusy||data.active||!timelineData||!timelineData.scenes.some(x=>x.selected);$('resumequeue').disabled=queueBusy||data.active||!q||!q.items.some(x=>['pending','failed','interrupted','cancelled'].includes(x.status));$('cancelqueue').disabled=!data.active;if(sig===queueSig)return;queueSig=sig;$('qitems').replaceChildren();if(!q)return;let done=q.items.filter(x=>x.status==='complete').length;$('qmsg').textContent=done+'/'+q.items.length+' completed'+(data.active?' · Processing':' · Saved');for(const x of q.items){let row=document.createElement('p');row.textContent='Frames '+x.bounds.start_frame+'–'+(x.bounds.end_frame-1)+' | '+x.status+(x.error?' | '+x.error:'');if(x.status==='complete'&&x.job_id){let link=document.createElement('button');link.textContent='Show saved results';link.onclick=()=>selectProject();row.append(' ',link)}$('qitems').append(row)}}catch(e){$('qmsg').textContent=String(e)}}
+async function startQueue(mode,sid=null){if(queueBusy||!timelineData)return;const id=$('projectid').value;queueBusy=true;try{const f=$('f').elements;const payload={revision:timelineData.revision,mode,scene_id:sid,steps:Number(f.steps.value),offload:f.offload.checked,separate:f.separate.checked,output_audio:f.output_audio.value};let r=await fetch('/projects/'+id+'/queue/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});let j=await r.json();if(!r.ok)throw Error(j.detail);$('qmsg').textContent='Queue started: '+j.count+' scenes'}catch(e){$('qmsg').textContent=String(e)}finally{queueBusy=false;await loadQueue()}}
+$('runqueue').onclick=()=>startQueue('selected');$('resumequeue').onclick=()=>startQueue('resume');$('cancelqueue').onclick=()=>fetch('/cancel',{method:'POST'});
+setInterval(loadQueue,3000);
+
+function manual(){ $('sceneid').value='';$('tlrev').value='';$('chosen').textContent='Manual interval';for(const name of ['start','length'])$('f').elements[name].readOnly=false; }
+$('manual').onclick=manual;
+async function loadTimeline(){const id=$('projectid').value;configuredTarget=false;activeTargetId=null;$('targetmessage').textContent='';$('targetpreview').hidden=true;$('sourceplayer').pause();$('sceneplayer').hidden=true;$('timelinepanel').hidden=!id;timelineData=null;$('scenes').replaceChildren();$('timelinebar').replaceChildren();manual();if(!id)return;try{const r=await fetch('/projects/'+id+'/timeline');const t=await r.json();if(!r.ok)throw Error(t.detail);if(id!==$('projectid').value)return;timelineData=t;await loadTarget();renderTimeline();loadReview()}catch(e){$('tmsg').textContent=String(e)}}
+
+let previewEnd=0,previewProject='',thumbGeneration=0,analysisPolling=false,analysisWasRunning=false;
+let configuredTarget=false,activeTargetId=null;
+
+
+async function loadTarget(){
+ const pid=$('projectid').value;if(!pid)return;
+ try{
+  const t=await jsonReq('/projects/'+pid+'/target');if(pid!==$('projectid').value)return;
+  configuredTarget=t.configured;activeTargetId=t.id||null;
+  $('targetstatus').textContent=t.configured?'Reference saved. Analyze scenes to refresh target annotations.':'Upload a clear photo containing only the singer. The app will find matching appearances automatically.';
+  const img=$('targetpreview');img.hidden=!t.has_photo;
+  if(t.has_photo)img.src='/projects/'+pid+'/target/photo?v='+encodeURIComponent(t.id);else img.removeAttribute('src');
+ }catch(e){$('targetstatus').textContent=String(e)}
+}
+$('targetform').onsubmit=async e=>{
+ e.preventDefault();const pid=$('projectid').value,file=$('targetphoto').files[0],button=$('targetsubmit');
+ if(!pid||!file)return;
+ if(file.size>12*1024*1024){$('targetmessage').textContent='Reference photo must be under 12 MiB.';return}
+ if(configuredTarget&&!confirm('Replace reference photo and clear scene selections?'))return;
+ button.disabled=true;$('targetmessage').textContent='Validating reference and preparing face models…';
+ try{
+  const data=new FormData();data.append('photo',file);
+  await jsonReq('/projects/'+pid+'/target',{method:'POST',body:data});
+  if(pid!==$('projectid').value)return;
+  await loadTimeline();$('targetmessage').textContent='Reference saved. Automatic annotation started below.';
+  await requestAnalysis(false);
+ }catch(e){$('targetmessage').textContent=String(e)}
+ finally{button.disabled=false}
+};
+function previewScene(x){
+ const pid=$('projectid').value,rate=timelineData.video.fps_num/timelineData.video.fps_den,v=$('sourceplayer');
+ $('sceneplayer').hidden=false;previewEnd=x.end_frame/rate;
+ const play=()=>{v.currentTime=x.start_frame/rate;v.play().catch(()=>{})};
+ if(previewProject!==pid){previewProject=pid;v.src='/projects/'+pid+'/source';v.addEventListener('loadedmetadata',play,{once:true})}else if(v.readyState)play();else v.addEventListener('loadedmetadata',play,{once:true});
+ $('previewlabel').textContent='Preview '+(x.start_frame/rate).toFixed(2)+'s – '+previewEnd.toFixed(2)+'s';
+ $('sceneplayer').scrollIntoView({behavior:'smooth',block:'nearest'});
+}
+$('sourceplayer').ontimeupdate=()=>{const v=$('sourceplayer');if(previewEnd&&v.currentTime>=previewEnd)v.pause()};
+function updateSceneStatus(){
+ const items=queueData?.queue?.items||[];
+ for(const card of $('scenes').children){const item=items.find(x=>x.scene_id===card.dataset.sid);const e=card.querySelector('.qstate');if(e)e.textContent=item?(' · '+item.status):''}
+}
+function renderTimeline(){
+ const t=timelineData;const generation=++thumbGeneration;$('scenes').replaceChildren();$('timelinebar').replaceChildren();
+ $('detect').textContent=t?'Refresh target annotations':'Detect scenes';$('detect').disabled=false;
+ $('redetect').disabled=!t;
+ if(!t){$('nextstep').textContent=configuredTarget?'Click Detect scenes to find shots and annotate the singer.':'Upload a reference photo above. Detection starts automatically.';$('tmsg').textContent='No scenes yet.';return}
+ const rate=t.video.fps_num/t.video.fps_den,pid=$('projectid').value,selected=t.scenes.filter(x=>x.selected).length,suggested=t.scenes.filter(x=>configuredTarget?x.target?.label==='target':x.analysis?.label==='candidate').length;
+ $('tmsg').textContent=t.scenes.length+' shots · '+suggested+' suggested · '+selected+' selected';
+ $('nextstep').textContent=!configuredTarget?'Upload the singer reference photo above, or select scenes manually.':selected?'Next: click Process selected scenes.':suggested?'Next: click Choose suggested, then process.':'No confident target matches. Check the reference photo or detection settings.';
+ $('runqueue').textContent='Process '+selected+' selected scene'+(selected===1?'':'s');
+ let pending=[];
+ for(const [i,x] of t.scenes.entries()){
+  const dur=(x.end_frame-x.start_frame)/rate;
+  let b=document.createElement('button');b.style.flexGrow=x.end_frame-x.start_frame;b.style.flexBasis='0';b.style.minWidth='2px';b.style.padding='0';b.style.background=x.selected?'#518c69':'#41577b';b.title='Scene '+(i+1);b.onclick=()=>previewScene(x);$('timelinebar').append(b);
+  if($('onlysuggested').checked&&!(configuredTarget?x.target?.label==='target':x.analysis?.label==='candidate'))continue;
+  const card=document.createElement('article');card.className='scene-card'+(x.selected?' selected':'');card.dataset.sid=x.id;
+  const img=document.createElement('img');img.alt='Preview loading';img.onclick=()=>previewScene(x);img.loading='lazy';pending.push([img,x.id]);
+  const body=document.createElement('div');body.className='body';const title=document.createElement('h3');title.textContent='Scene '+(i+1)+' · '+dur.toFixed(2)+'s';
+  const badge=document.createElement('div');badge.className='badge';const labels={candidate:'Suggested · visible face',multiple:'Review · multiple faces',review:'Review · intermittent face / duration',no_face:'No face detected',unknown:'Analysis unavailable'};badge.textContent=configuredTarget?({target:'Target matched',review:'Target uncertain · review',absent:'Target not detected'}[x.target?.label]||'Target not annotated'):labels[x.analysis?.label]||'Not analyzed';
+  const status=document.createElement('span');status.className='qstate';badge.append(status);
+  const choice=document.createElement('input');choice.type='checkbox';choice.checked=x.selected;choice.disabled=dur>15||dur<.1||(configuredTarget&&x.target?.label!=='target');choice.onchange=()=>editScene(x,'select',null,choice.checked);
+  const label=document.createElement('label');label.append(choice,dur>15?' Split long shot first':' Process this scene');
+  const preview=document.createElement('button');preview.textContent='▶ Preview';preview.onclick=()=>previewScene(x);
+  const retry=document.createElement('button');retry.textContent='Process / retry';retry.disabled=dur>15||dur<.1||(configuredTarget&&x.target?.label!=='target');retry.onclick=()=>startQueue('scene',x.id);
+  const adv=document.createElement('details'),sum=document.createElement('summary');sum.textContent='Edit boundaries';adv.append(sum);
+  const detail=document.createElement('p');detail.textContent='Frames '+x.start_frame+'–'+(x.end_frame-1);
+  const frame=document.createElement('input');frame.type='number';frame.step='1';frame.value=Math.floor((x.start_frame+x.end_frame)/2);frame.style.width='100%';
+  for(const [name,act] of [['Split','split'],['Move end','boundary'],['Merge next','merge']]){let z=document.createElement('button');z.textContent=name;z.disabled=act!=='split'&&i===t.scenes.length-1;z.onclick=()=>editScene(x,act,act==='merge'?null:Number(frame.value));adv.append(z)}
+  adv.append(detail,frame);
+  body.append(title,badge,label,preview,retry,adv);card.append(img,body);$('scenes').append(card)
+ }
+ // Sequential request for legacy thumbnails, avoiding lock collisions; cached thumbnails are immediate.
+ (async()=>{for(const [img,id] of pending){if(generation!==thumbGeneration)return;try{const r=await fetch('/projects/'+pid+'/thumb/'+id+'?revision='+encodeURIComponent(t.revision));if(!r.ok)throw Error('HTTP '+r.status);const blob=await r.blob();if(generation!==thumbGeneration)return;const u=URL.createObjectURL(blob);img.onload=()=>URL.revokeObjectURL(u);img.src=u;img.alt='Scene preview'}catch(e){img.alt='Preview unavailable · click Refresh after processing'}}})();
+ updateSceneStatus();
+}
+async function requestAnalysis(redetect=false){
+ const pid=$('projectid').value;if(!pid)return;
+ if(redetect&&timelineData&&!confirm('Detect new boundaries? Changed shots need new processing and approval. Previous timeline and results are retained.'))return;
+ $('detect').disabled=true;$('redetect').disabled=true;
+ try{await postJSON('/projects/'+pid+'/analysis',{mode:$('detectmode').value,redetect,revision:timelineData?.revision||null});analysisWasRunning=true;await pollAnalysis()}catch(e){$('tmsg').textContent=String(e);$('detect').disabled=false;$('redetect').disabled=false}
+}
+async function pollAnalysis(){
+ const pid=$('projectid').value;if(!pid||analysisPolling)return;analysisPolling=true;
+ try{const p=await jsonReq('/projects/'+pid+'/analysis');if(pid!==$('projectid').value)return;
+ const bar=$('analysisprogress');bar.hidden=p.status!=='running';
+ if(p.status==='running'){ $('nextstep').textContent='Analyzing video; selection will be available when analysis finishes.';analysisWasRunning=true;$('detect').disabled=true;$('redetect').disabled=true;$('tmsg').textContent=p.stage+(p.total?' · '+p.done+'/'+p.total:'');if(p.total){bar.max=p.total;bar.value=p.done}else bar.removeAttribute('value')}
+ else if(analysisWasRunning){analysisWasRunning=false;$('detect').disabled=false;$('redetect').disabled=false;if(p.status==='complete')await loadTimeline();else $('tmsg').textContent=p.error||'Analysis stopped'}
+ }catch(e){}finally{analysisPolling=false}
+}
+$('detect').onclick=()=>requestAnalysis(false);$('redetect').onclick=()=>requestAnalysis(true);
+$('onlysuggested').onchange=renderTimeline;
+$('selectsuggested').onclick=()=>editScene({id:''},'select_candidates');
+$('selectall').onclick=()=>editScene({id:''},'select_all');
+$('selectnone').onclick=()=>editScene({id:''},'select_none');
+setInterval(pollAnalysis,1500);
+function openScene(x){const t=timelineData,rate=t.video.fps_num/t.video.fps_den,len=(x.end_frame-x.start_frame)/rate;if(len>15||len<0.1){$('tmsg').textContent='Split this scene before inference (0.1–15 seconds).';return}$('sceneid').value=x.id;$('tlrev').value=t.revision;for(const [name,value] of [['start',x.start_frame/rate],['length',len]]){let el=$('f').elements[name];el.value=value.toFixed(2);el.readOnly=true}$('chosen').textContent='Selected timeline scene: frames '+x.start_frame+'–'+(x.end_frame-1);$('f').scrollIntoView({behavior:'smooth'})}
+async function editScene(x,action,frame=null,selected=null){const id=$('projectid').value;try{let r=await fetch('/projects/'+id+'/timeline/edit',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({revision:timelineData.revision,action,scene_id:x.id,frame,selected})});let t=await r.json();if(!r.ok)throw Error(t.detail);timelineData=t;manual();renderTimeline();loadReview()}catch(e){$('tmsg').textContent=String(e)}}
+$('reloadtimeline').onclick=loadTimeline;
+
+$('projects').onchange=()=>{selectProject();loadTimeline().then(loadReview);queueSig='';loadQueue()};
+
+
+let pauseProjectUpload=false;
+
+let preparedVideo=null;
+function resetPreparedVideo(){preparedVideo=null;const el=$('preflightinfo');if(el)el.textContent='';}
+async function prepareLocalVideo(file,height,seconds,bitrate,show){
+ if(!window.MediaRecorder||!window.AudioContext||!HTMLCanvasElement.prototype.captureStream)throw Error('Local video compression is not supported by this browser. Use desktop Chrome or Edge, or a Drive path. Original file was not uploaded.');
+ const key=[file.name,file.size,file.lastModified,height,seconds,bitrate].join('|');
+ if(preparedVideo&&preparedVideo.key===key)return preparedVideo.file;
+ const url=URL.createObjectURL(file),v=document.createElement('video');v.preload='auto';v.playsInline=true;v.src=url;
+ const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d',{alpha:false});
+ let audio=null,stream=null,rec=null,frameId=null,timer=null,abortTimer=null,source=null,monitor=null;
+ const parts=[];
+ try{
+  show('Reading local video metadata (no upload)',0,0,0,null);
+  await new Promise((resolve,reject)=>{let t=setTimeout(()=>reject(Error('Local video metadata timed out')),30000);v.onloadedmetadata=()=>{clearTimeout(t);resolve()};v.onerror=()=>{clearTimeout(t);reject(Error('Browser cannot decode this video; original was not uploaded'))};});
+  const total=Math.min(seconds||v.duration,v.duration);
+  if(!Number.isFinite(total)||total<=0||!v.videoWidth||!v.videoHeight)throw Error('Invalid local video duration or dimensions');
+  const scale=height?Math.min(1,height/v.videoHeight):1;
+  canvas.width=Math.max(2,Math.floor(v.videoWidth*scale/2)*2);canvas.height=Math.max(2,Math.floor(v.videoHeight*scale/2)*2);
+  // A test derivative uses a 25 fps browser capture; timestamps and original audio are captured together.
+  // Source frame-exact production mode is intentionally left untouched.
+  stream=canvas.captureStream(25);
+  audio=new AudioContext();await audio.resume();
+  source=audio.createMediaElementSource(v);const dest=audio.createMediaStreamDestination();source.connect(dest);
+  monitor=audio.createGain();monitor.gain.value=0;source.connect(monitor);monitor.connect(audio.destination);
+  for(const t of dest.stream.getAudioTracks())stream.addTrack(t);
+  const candidates=['video/webm;codecs=vp8,opus','video/webm;codecs=vp9,opus','video/mp4'];
+  const mime=candidates.find(x=>MediaRecorder.isTypeSupported(x));
+  if(!mime)throw Error('No supported browser video encoder. Original file was not uploaded.');
+  rec=new MediaRecorder(stream,{mimeType:mime,videoBitsPerSecond:bitrate*1000000,audioBitsPerSecond:128000});
+  const started=performance.now();
+  const result=new Promise((resolve,reject)=>{
+   rec.ondataavailable=e=>{if(e.data.size)parts.push(e.data)};
+   rec.onerror=e=>reject(Error('Browser encoder failed: '+(e.error?.message||'unknown error')));
+   rec.onstop=()=>resolve(new Blob(parts,{type:rec.mimeType||mime}));
+   const stop=()=>{v.pause();if(rec.state!=='inactive')rec.stop()};
+   v.onended=stop;
+   v.onerror=()=>{stop();reject(Error('Video decoding failed'))};
+   const tick=()=>{
+    if(pauseProjectUpload){stop();reject(Error('Local preparation cancelled; nothing uploaded'));return}
+    if(v.currentTime>=total||v.ended){stop();return}
+    if(v.readyState>=2)ctx.drawImage(v,0,0,canvas.width,canvas.height);
+    frameId=requestAnimationFrame(tick);
+   };
+   timer=setInterval(()=>{
+    if(pauseProjectUpload){stop();reject(Error('Local preparation cancelled; nothing uploaded'));return}
+    const elapsed=(performance.now()-started)/1000,done=Math.min(v.currentTime,total);
+    $('pmsg').textContent='Compressing locally (no upload) | '+Math.floor(done/total*100)+'%';
+    $('pprogress').max=total;$('pprogress').value=done;
+    $('pdetail').textContent=done.toFixed(1)+' / '+total.toFixed(1)+' seconds of video | Estimated remaining: '+(done>0?Math.ceil((total-done)*elapsed/done)+'s':'calculating')+' | Keep this tab visible';
+    if(done>=total||v.ended)stop();
+   },250);
+   abortTimer=setTimeout(()=>{stop();reject(Error('Local encoding timed out; original was not uploaded'))},Math.max(60000,(total*3+30)*1000));
+   rec.start(500);
+   v.play().then(()=>{frameId=requestAnimationFrame(tick)}).catch(e=>{stop();reject(Error('Local playback failed: '+e.message))});
+  });
+  const blob=await result;
+  if(pauseProjectUpload)throw Error('Local preparation cancelled; nothing uploaded');
+  if(blob.size<1024||blob.size>=file.size)throw Error('Compression did not reduce the file size. Select a shorter duration or lower bitrate; original was not uploaded.');
+  const ext=mime.includes('mp4')?'mp4':'webm';
+  const reduced=new File([blob],file.name.replace(/\.[^.]+$/,'')+'-local-test.'+ext,{type:blob.type,lastModified:file.lastModified});
+  preparedVideo={key,file:reduced};
+  $('preflightinfo').textContent='Local test copy: '+(file.size/1048576).toFixed(1)+' MiB → '+(reduced.size/1048576).toFixed(1)+' MiB | '+canvas.width+' × '+canvas.height+' | 25 fps capture | Original never uploaded';
+  return reduced;
+ }finally{
+  clearInterval(timer);clearTimeout(abortTimer);if(frameId!==null)cancelAnimationFrame(frameId);
+  v.pause();if(rec&&rec.state!=='inactive')rec.stop();if(stream)for(const t of stream.getTracks())t.stop();
+  if(source)source.disconnect();if(monitor)monitor.disconnect();if(audio)await audio.close().catch(()=>{});
+  v.removeAttribute('src');v.load();URL.revokeObjectURL(url);
+ }
+}
+
+
+$('pstop').onclick=()=>{pauseProjectUpload=true;$('pmsg').textContent='Pausing after current chunk…'};
+async function hashBuffer(buf){return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',buf)),x=>x.toString(16).padStart(2,'0')).join('')}
+async function jsonReq(url,opts={}){const r=await fetch(url,opts);let j;try{j=await r.json()}catch(e){throw Error('HTTP '+r.status)}if(!r.ok)throw Error(typeof j.detail==='string'?j.detail:JSON.stringify(j.detail));return j}
+async function postJSON(url,data){return jsonReq(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)})}
+const sleepUpload=ms=>new Promise(r=>setTimeout(r,ms));
+async function uploadLarge(file,role,show){
+ // Fingerprint includes file identity and samples from both ends. Each transmitted chunk has its own SHA-256.
+ const edge=65536,first=await file.slice(0,edge).arrayBuffer(),last=await file.slice(Math.max(0,file.size-edge)).arrayBuffer();
+ const fingerprint=await hashBuffer(new TextEncoder().encode(JSON.stringify([file.name,file.size,file.lastModified,await hashBuffer(first),await hashBuffer(last)])));
+ const init=await postJSON('/uploads/init',{name:file.name,size:file.size,fingerprint});
+ let offset=init.offset,initial=offset,started=performance.now();
+ function report(){let speed=(offset-initial)/Math.max(.001,(performance.now()-started)/1000);show('Uploading '+role+(initial?' (resumed)':''),offset,file.size,speed,speed>0?(file.size-offset)/speed:null)}
+ report();
+ if(!init.sealed){
+  while(offset<file.size){
+   if(pauseProjectUpload)throw Error('Upload paused. Select the same files and click Create project to resume.');
+   const end=Math.min(file.size,offset+init.chunk_size),data=await file.slice(offset,end).arrayBuffer(),digest=await hashBuffer(data);
+   let ok=false;
+   for(let tries=0;tries<5&&!ok;tries++){
+    try{const j=await jsonReq('/uploads/'+init.id+'/chunk?offset='+offset,{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Chunk-SHA256':digest},body:data});offset=j.offset;ok=true}
+    catch(e){await sleepUpload(1000*(tries+1));try{const p=await jsonReq('/uploads/'+init.id);if(p.offset===end){offset=end;ok=true}else if(p.offset!==offset)throw Error('Unexpected server upload offset')}catch(_){}if(tries===4&&!ok)throw Error('Upload interrupted. Select the same files and retry to resume.')}
+   }
+   report();
+  }
+  await postJSON('/uploads/'+init.id+'/finish',{size:file.size});
+ }
+ return init.id;
+}
+$('pf').onsubmit=async e=>{
+ e.preventDefault();const button=e.target.querySelector('button');button.disabled=true;pauseProjectUpload=false;$('pstop').hidden=false;
+ const rid=Array.from(crypto.getRandomValues(new Uint8Array(16)),x=>x.toString(16).padStart(2,'0')).join('');
+ const data=new FormData(e.target);data.set('request_id',rid);
+ const start=performance.now();let finished=false,timer=null;
+ const bar=$('pprogress');bar.hidden=false;bar.removeAttribute('value');
+ const fmt=n=>Math.max(0,n).toFixed(1),mb=n=>fmt(n/1048576)+' MiB',sec=n=>Math.round(n)+'s';
+ function show(stage,done,total,speed,eta){
+   $('pmsg').textContent=stage+' | Elapsed '+sec((performance.now()-start)/1000);
+   if(total>0){bar.max=total;bar.value=done;$('pdetail').textContent=Math.floor(100*done/total)+'% of current stage | '+mb(done)+' / '+mb(total)+(speed>0?' | '+fmt(speed/1048576)+' MiB/s':'')+(Number.isFinite(eta)?' | Estimated remaining for this stage: '+sec(eta):'')}
+   else{bar.removeAttribute('value');$('pdetail').textContent='Duration not measurable yet; operation active.'}
+ }
+ async function finish(pid){if(finished)return;finished=true;clearInterval(timer);show('Project saved',1,1,0,0);button.disabled=false;await loadProjects(pid)}
+ async function failed(msg){if(finished)return;finished=true;clearInterval(timer);button.disabled=false;bar.hidden=true;$('pmsg').textContent=msg}
+ try{
+   const height=Number(data.get('test_height')),seconds=Number(data.get('test_seconds')),bitrate=Number(data.get('test_bitrate'))||2;
+   const video=data.get('video');
+   if(video instanceof File&&video.size&&(height||seconds)){
+     $('pstop').textContent='Cancel local preparation / pause upload';
+     const reduced=await prepareLocalVideo(video,height,seconds,bitrate,show);
+     data.set('video',reduced);data.set('local_test','true');
+   }
+   data.delete('test_bitrate');
+   for(const role of ['video','song','vocals']){const file=data.get(role);if(file instanceof File&&file.size){const id=await uploadLarge(file,role,show);data.set(role+'_upload_id',id)}data.delete(role)}
+   if(pauseProjectUpload)throw Error('Upload paused. Click Create project to resume.');
+   $('pstop').hidden=true;show('Preparing project',0,0,0,null);
+   let missing=0;
+   timer=setInterval(async()=>{if(finished)return;try{let p=await jsonReq('/projects/progress/'+rid,{cache:'no-store'});if(finished)return;show(p.stage+(p.role?' · '+p.role:''),p.done,p.total,p.speed,p.eta);if(p.status==='failed')await failed(p.error||'Project creation failed');else if(p.status==='complete')await finish(p.project_id);else if(!p.status&&++missing>120)await failed('Server did not start project creation. Check project list before retrying.');else if(p.status)missing=0}catch(err){if(!finished)$('pdetail').textContent='Progress connection interrupted; checking again…'}},1000);
+   try{const res=await fetch('/projects',{method:'POST',body:data});if(finished)return;if([502,504,524].includes(res.status)){$('pmsg').textContent='Tunnel response timed out; checking server progress';return}const m=await res.json();if(!res.ok)throw Error(m.detail||res.status);await finish(m.id)}catch(err){if(err instanceof TypeError){$('pmsg').textContent='Connection interrupted; checking server progress';return}await failed('Project creation failed: '+err)}
+ }catch(err){await failed(String(err))}finally{$('pstop').hidden=true;if(finished||!timer)button.disabled=false}
+};
+
+loadProjects();
+
+setInterval(refresh,2000);refresh();
+</script></body></html>"""
