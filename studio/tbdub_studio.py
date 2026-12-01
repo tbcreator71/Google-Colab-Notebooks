@@ -478,7 +478,7 @@ def analyze_scenes(pid,mode='balanced',redetect=False,expected_revision=None):
                 match_ratio=len(matches)/max(1,len(samples));missing=len(samples)-decoded
                 match_label='target' if match_ratio>=.8 and not uncertain and not missing and .1<=duration<=15 else ('review' if matches or uncertain or missing else 'absent')
                 x['target']={'id':reference['id'],'label':match_label,'samples':len(samples),'matches':matches,'ratio':round(match_ratio,2),'other_faces':other,'uncertain':uncertain}
-                if match_label!='target':x['selected']=False
+                # Preserve manual selections when refreshing recommendations.
             # Recommendations are not approvals.
             analysis_state.update(done=i+1,total=len(t['scenes']))
     finally:
@@ -490,7 +490,7 @@ def analyze_scenes(pid,mode='balanced',redetect=False,expected_revision=None):
         previous={(x['start_frame'],x['end_frame']):x for x in old['scenes']}
         for x in t['scenes']:
             p=previous.get((x['start_frame'],x['end_frame']))
-            if p:x.update(id=p['id'],selected=p['selected'] and (not reference or x.get('target',{}).get('label')=='target'))
+            if p:x.update(id=p['id'],selected=p['selected'])
     return save_timeline(pid,t)
 class AnalysisRequest(BaseModel):
     mode:str='balanced'
@@ -658,7 +658,7 @@ def annotate_target(pid,t,video):
             ratio=len(matches)/max(1,len(frames));dur=count*t['video']['fps_den']/t['video']['fps_num']
             label='target' if ratio>=.8 and not uncertain and not missing and .1<=dur<=15 else ('review' if matches or uncertain or missing else 'absent')
             x['target']={'id':target['id'],'label':label,'samples':len(frames),'matches':matches,'ratio':round(ratio,2),'other_faces':other,'uncertain':uncertain}
-            if label!='target':x['selected']=False
+            # Recommendations do not change manual selections.
             analysis_state.update(done=i+1,total=len(t['scenes']))
     finally:cap.release()
     return t
@@ -670,7 +670,8 @@ def make_target_crop(pid,sid,source,d):
     if not target:return source,None
     if not sid:raise ValueError('Target configured: choose an annotated timeline scene')
     t=read_timeline(pid);scene=next((x for x in t['scenes'] if x['id']==sid),None)
-    if not scene or scene.get('target',{}).get('id')!=target['id'] or scene['target']['label']!='target':raise ValueError('Target annotation missing or uncertain; review before processing')
+    if not scene:raise ValueError('Choose an existing timeline scene')
+    # Sampled annotations are advisory. Verify the reference in every actual inference frame.
     detector,recognizer=face_models();cap=cv2.VideoCapture(str(source));boxes=[];faces=[]
     crop=d/'target-crop.mp4';writer=None
     try:
@@ -737,11 +738,11 @@ def edit_timeline(pid:str,edit:TimelineEdit):
         scenes=t['scenes'];target=read_target(pid)
         def eligible(scene):
             seconds=(scene['end_frame']-scene['start_frame'])*t['video']['fps_den']/t['video']['fps_num']
-            annotation=scene.get('target',{})
-            return .1<=seconds<=15 and (not target or (annotation.get('id')==target['id'] and annotation.get('label')=='target'))
+            return .1<=seconds<=15
         if edit.action in ('select_all','select_none','select_candidates'):
             for scene in scenes:
-                scene['selected']=edit.action=='select_all' or (edit.action=='select_candidates' and (scene.get('target',{}).get('label')=='target' if read_target(pid) else scene.get('analysis',{}).get('label')=='candidate'))
+                annotation=scene.get('target',{})
+                scene['selected']=edit.action=='select_all' or (edit.action=='select_candidates' and ((annotation.get('id')==target['id'] and annotation.get('label')=='target') if target else scene.get('analysis',{}).get('label')=='candidate'))
                 if not eligible(scene):scene['selected']=False
             return save_timeline(pid,t)
         i=next((i for i,x in enumerate(scenes) if x['id']==edit.scene_id),-1)
@@ -749,7 +750,7 @@ def edit_timeline(pid:str,edit:TimelineEdit):
         x=scenes[i];a,b=x['start_frame'],x['end_frame']
         if edit.action=='select':
             if edit.selected is None: raise ValueError('Missing selection')
-            if edit.selected and not eligible(x):raise ValueError('Scene is not eligible; refresh annotations or split the shot')
+            if edit.selected and not eligible(x):raise ValueError('Scene must be 0.1–15 seconds; split long shots first')
             x['selected']=edit.selected
         elif edit.action=='split':
             f=edit.frame
@@ -1016,11 +1017,8 @@ def start_queue(pid:str,req:QueueRequest):
         target=read_target(pid);target_id=target['id'] if target else None
         if req.mode=='resume' and q.get('target_id')!=target_id:raise ValueError('Reference changed; start a new queue')
         q['target_id']=target_id
-        if target:
-            for item in q['items']:
-                if item['status']=='pending':
-                    annotation=scenes.get(item['scene_id'],{}).get('target',{})
-                    if annotation.get('id')!=target['id'] or annotation.get('label')!='target':raise ValueError('Choose only confidently annotated target scenes')
+        # Manual scene choices are allowed regardless of sampled recommendations.
+        # make_target_crop performs the strict per-frame reference check before inference.
         if not any(x['status']=='pending' for x in q['items']): raise ValueError('No unfinished scenes')
         if old and req.mode!='resume':
             history=project_path(pid)/'queue-history';history.mkdir(exist_ok=True)
@@ -1371,7 +1369,7 @@ function renderTimeline(){
  if(!t){$('nextstep').textContent=configuredTarget?'Click Detect scenes to find shots and annotate the singer.':'Upload a reference photo above. Detection starts automatically.';$('tmsg').textContent='No scenes yet.';return}
  const rate=t.video.fps_num/t.video.fps_den,pid=$('projectid').value,selected=t.scenes.filter(x=>x.selected).length,suggested=t.scenes.filter(x=>configuredTarget?x.target?.label==='target':x.analysis?.label==='candidate').length;
  $('tmsg').textContent=t.scenes.length+' shots · '+suggested+' suggested · '+selected+' selected';
- $('nextstep').textContent=!configuredTarget?'Upload the singer reference photo above, or select scenes manually.':selected?'Next: click Process selected scenes.':suggested?'Next: click Choose suggested, then process.':'No confident target matches. Check the reference photo or detection settings.';
+ $('nextstep').textContent=!configuredTarget?'Upload the singer reference photo above, or select scenes manually.':selected?'Next: click Process selected scenes.':suggested?'Next: click Choose suggested, then process.':'No confident sampled matches. You can still select scenes manually; the target is checked frame by frame before inference.';
  $('runqueue').textContent='Process '+selected+' selected scene'+(selected===1?'':'s');
  let pending=[];
  for(const [i,x] of t.scenes.entries()){
@@ -1383,10 +1381,10 @@ function renderTimeline(){
   const body=document.createElement('div');body.className='body';const title=document.createElement('h3');title.textContent='Scene '+(i+1)+' · '+dur.toFixed(2)+'s';
   const badge=document.createElement('div');badge.className='badge';const labels={candidate:'Suggested · visible face',multiple:'Review · multiple faces',review:'Review · intermittent face / duration',no_face:'No face detected',unknown:'Analysis unavailable'};badge.textContent=configuredTarget?({target:'Target matched',review:'Target uncertain · review',absent:'Target not detected'}[x.target?.label]||'Target not annotated'):labels[x.analysis?.label]||'Not analyzed';
   const status=document.createElement('span');status.className='qstate';badge.append(status);
-  const choice=document.createElement('input');choice.type='checkbox';choice.checked=x.selected;choice.disabled=dur>15||dur<.1||(configuredTarget&&x.target?.label!=='target');choice.onchange=()=>editScene(x,'select',null,choice.checked);
+  const choice=document.createElement('input');choice.type='checkbox';choice.checked=x.selected;choice.disabled=dur>15||dur<.1;choice.title=choice.disabled?'Scene must be 0.1–15 seconds. Split long shots.':'Manual selection; recommendations are advisory.';choice.onchange=()=>editScene(x,'select',null,choice.checked);
   const label=document.createElement('label');label.append(choice,dur>15?' Split long shot first':' Process this scene');
   const preview=document.createElement('button');preview.textContent='▶ Preview';preview.onclick=()=>previewScene(x);
-  const retry=document.createElement('button');retry.textContent='Process / retry';retry.disabled=dur>15||dur<.1||(configuredTarget&&x.target?.label!=='target');retry.onclick=()=>startQueue('scene',x.id);
+  const retry=document.createElement('button');retry.textContent='Process / retry';retry.disabled=dur>15||dur<.1;retry.onclick=()=>startQueue('scene',x.id);
   const adv=document.createElement('details'),sum=document.createElement('summary');sum.textContent='Edit boundaries';adv.append(sum);
   const detail=document.createElement('p');detail.textContent='Frames '+x.start_frame+'–'+(x.end_frame-1);
   const frame=document.createElement('input');frame.type='number';frame.step='1';frame.value=Math.floor((x.start_frame+x.end_frame)/2);frame.style.width='100%';
