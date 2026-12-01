@@ -416,16 +416,17 @@ def apply_scene_suggestions(t,reference):
         annotation=scene.get('target',{})
         recommended=(annotation.get('id')==target_id and annotation.get('label')=='target') if reference else scene.get('analysis',{}).get('label')=='candidate'
         eligible=.1<=seconds<=15
-        scene['selected']=bool(eligible and scene.get('selection_override',recommended))
+        preview=scene.get('face_preview',{})
+        index=preview.get('suggested_index')
+        manual_face=scene.get('manual_face')
+        scene['selected']=bool(eligible and scene.get('selection_override',recommended) and (manual_face or index is not None))
+        scene['selected_face']=index if scene['selected'] and not manual_face else None
     t['auto_selection_initialized']=True
     return t
 
 def analyze_scenes(pid,mode='balanced',redetect=False,expected_revision=None):
     pm=read_project(pid);video=restore_asset(pid,pm['assets']['video'])
     old=read_timeline(pid)
-    if old and not old.get('auto_selection_initialized') and any(x.get('selected') for x in old['scenes']):
-        # Preserve established choices when migrating an older project.
-        for x in old['scenes']:x.setdefault('selection_override',bool(x.get('selected')))
     if old and redetect and old['revision']!=expected_revision: raise ValueError('Timeline changed; reload')
     if not old or redetect:
         analysis_state.update(stage='Detecting shot boundaries',done=0,total=0)
@@ -459,6 +460,7 @@ def analyze_scenes(pid,mode='balanced',redetect=False,expected_revision=None):
             a,b=x['start_frame'],x['end_frame'];count=b-a
             samples=sorted(set(a+round((count-1)*j/max(1,min(11,count-1))) for j in range(min(12,count))))
             hits=multi=decoded=0;best=None;best_score=-1;mid=(a+b-1)//2
+            best_faces=[];best_frame=mid;best_index=None
             matches=[];uncertain=other=0;best_target=None;best_target_score=-1
             for f in samples:
                 cap.set(cv2.CAP_PROP_POS_FRAMES,f);ok,im=cap.read()
@@ -468,24 +470,33 @@ def analyze_scenes(pid,mode='balanced',redetect=False,expected_revision=None):
                 sizes=[(f['box'][2]-f['box'][0])*(f['box'][3]-f['box'][1]) for f in found if f['box'][2]-f['box'][0]>=.075 and f['box'][3]-f['box'][1]>=.10]
                 hits+=bool(sizes);multi+=len(sizes)>1
                 score=(max(sizes) if sizes else 0)*10-abs(f-mid)/max(1,count)*.1
-                if score>best_score:best_score=score;best=im
+                if score>best_score:
+                    best_score=score;best=im;best_faces=found;best_frame=f
                 if reference:
                     face,match_label,confidence=pick_match(found,reference['refs'])
                     if face:
                         matches.append({'frame':f,'box':face['box'],'score':round(confidence,3)});other+=max(0,len(found)-1)
-                        if confidence>best_target_score:best_target_score=confidence;best_target=(im,face['box'])
+                        if confidence>best_target_score:best_target_score=confidence;best_target=(im,found,f,next(j for j,z in enumerate(found) if z is face))
                     elif match_label=='uncertain':uncertain+=1
             if best_target is not None:
-                best,box=best_target
-                best=best.copy();h,w=best.shape[:2];x1,y1,x2,y2=box
-                cv2.rectangle(best,(int(x1*w),int(y1*h)),(min(w-1,int(x2*w)),min(h-1,int(y2*h))),(70,210,120),max(2,round(w/320)))
+                best,best_faces,best_frame,best_index=best_target
+            elif not reference and len(best_faces)==1:best_index=0
+            manual_choice=x.get('manual_face')
+            if manual_choice and a<=manual_choice['frame']<b:
+                try:
+                    im=read_frame(cap,manual_choice['frame'])
+                    best=im;best_frame=manual_choice['frame'];best_faces=detect_faces(im,detector,recognizer);best_index=None
+                except RuntimeError:
+                    pass
             if best is not None:
                 h,w=best.shape[:2];thumb=cv2.resize(best,(480,max(1,round(h*480/w))),interpolation=cv2.INTER_AREA)
-                p=scene_dir(pid)/(f'{mid}.jpg');tmp=p.with_name(uuid.uuid4().hex+'.jpg')
+                thumb_key=uuid.uuid4().hex
+                p=scene_dir(pid)/(thumb_key+'.jpg');tmp=p.with_name(uuid.uuid4().hex+'.jpg')
                 if cv2.imwrite(str(tmp),thumb,[cv2.IMWRITE_JPEG_QUALITY,85]):
                     tmp.replace(p)
                     archived=project_path(pid)/'thumbnails'/p.name;archived.parent.mkdir(exist_ok=True)
                     shutil.copyfile(p,archived)
+                    x['face_preview']={'key':thumb_key,'frame':best_frame,'faces':[{'box':z['box']} for z in best_faces],'suggested_index':best_index}
             ratio=hits/max(1,decoded);duration=count/fps
             label='unknown' if decoded==0 else ('multiple' if multi else ('candidate' if ratio>=.6 and .8<=duration<=15 else ('review' if hits else 'no_face')))
             x['analysis']={'label':label,'samples':decoded,'face_samples':hits,'multiple_samples':multi,'backend':backend,'face_ratio':round(ratio,2)}
@@ -508,6 +519,7 @@ def analyze_scenes(pid,mode='balanced',redetect=False,expected_revision=None):
             if p:
                 x['id']=p['id']
                 if 'selection_override' in p:x['selection_override']=p['selection_override']
+                if 'manual_face' in p:x['manual_face']=p['manual_face']
     apply_scene_suggestions(t,reference)
     return save_timeline(pid,t)
 class AnalysisRequest(BaseModel):
@@ -648,7 +660,7 @@ async def choose_target(pid:str,photo:UploadFile=File(...)):
         t=read_timeline(pid)
         if t:
             for z in t['scenes']:
-                z.pop('target',None);z.pop('selection_override',None);z['selected']=False
+                z.pop('target',None);z.pop('selection_override',None);z.pop('manual_face',None);z.pop('face_preview',None);z.pop('selected_face',None);z['selected']=False
             t.pop('auto_selection_initialized',None)
             save_timeline(pid,t)
         return {'configured':True,'id':uid}
@@ -687,19 +699,44 @@ def make_target_crop(pid,sid,source,d):
     # across identity gaps, and never fall back to the largest/most confident face.
     import cv2,numpy as np
     target=read_target(pid)
-    if not target:return source,None
-    if not sid:raise ValueError('Target configured: choose an annotated timeline scene')
+    if not sid:
+        if target:raise ValueError('Target configured: choose an annotated timeline scene')
+        return source,None
     t=read_timeline(pid);scene=next((x for x in t['scenes'] if x['id']==sid),None)
     if not scene:raise ValueError('Choose an existing timeline scene')
-    # Sampled annotations are advisory. Verify the reference in every actual inference frame.
-    detector,recognizer=face_models();cap=cv2.VideoCapture(str(source));boxes=[];faces=[]
+    manual=scene.get('manual_face')
+    if not manual and not target:return source,None
+    detector,recognizer=face_models()
+    refs=target['refs'] if target else []
+    if manual:
+        pm=read_project(pid);original=restore_asset(pid,pm['assets']['video'])
+        reference_cap=cv2.VideoCapture(str(original))
+        try:im=read_frame(reference_cap,manual['frame'])
+        finally:reference_cap.release()
+        detected=detect_faces(im,detector,recognizer)
+        def iou(box,other):
+            x1,y1,x2,y2=box;a,b,c,d=other
+            intersection=max(0,min(x2,c)-max(x1,a))*max(0,min(y2,d)-max(y1,b))
+            return intersection/max(1e-9,(x2-x1)*(y2-y1)+(c-a)*(d-b)-intersection)
+        matches=sorted(((iou(manual['box'],z['box']),i,z) for i,z in enumerate(detected)),key=lambda z:z[0],reverse=True)
+        if matches and matches[0][0]>=.25 and (len(matches)==1 or matches[0][0]-matches[1][0]>=.1):
+            refs=[matches[0][2]['feature']]
+        else:
+            # Retry detection on the user-drawn region, with surrounding context.
+            h,w=im.shape[:2];x1,y1,x2,y2=np.array(manual['box'])*[w,h,w,h]
+            dx=(x2-x1)*.35;dy=(y2-y1)*.35
+            crop=im[max(0,int(y1-dy)):min(h,int(y2+dy)),max(0,int(x1-dx)):min(w,int(x2+dx))]
+            found=detect_faces(crop,detector,recognizer) if crop.size else []
+            if len(found)!=1:raise ValueError('Cannot establish a reliable reference from the drawn face; use a clearer shot')
+            refs=[found[0]['feature']]
+    cap=cv2.VideoCapture(str(source));boxes=[];faces=[]
     crop=d/'target-crop.mp4';writer=None
     try:
         while True:
             if cancel.is_set():raise InterruptedError('Cancelled')
             ok,im=cap.read()
             if not ok:break
-            found=detect_faces(im,detector,recognizer);face,label,score=pick_match(found,target['refs'])
+            found=detect_faces(im,detector,recognizer);face,label,score=pick_match(found,refs)
             if not face:raise ValueError(f'Target not confidently matched at inference frame {len(boxes)}; split or choose a clearer shot')
             h,w=im.shape[:2];x1,y1,x2,y2=np.array(face['box'])*[w,h,w,h]
             side=max(x2-x1,y2-y1)*1.65;cx=(x1+x2)/2;cy=(y1+y2)/2
@@ -718,7 +755,7 @@ def make_target_crop(pid,sid,source,d):
         cap.release()
         if writer:writer.release()
     if not boxes:raise ValueError('No target crop frames')
-    atomic_json(d/'target-track.json',{'target_id':target['id'],'boxes':boxes,'faces':faces,'fps':25})
+    atomic_json(d/'target-track.json',{'target_id':target['id'] if target else None,'manual_face':manual,'boxes':boxes,'faces':faces,'fps':25})
     return crop,boxes
 def composite_target(source,generated,boxes,dest):
     import cv2,numpy as np
@@ -748,6 +785,9 @@ class TimelineEdit(BaseModel):
     scene_id:str
     frame:int|None=None
     selected:bool|None=None
+    face_index:int|None=None
+    face_box:list[float]|None=None
+    preview_key:str|None=None
 @app.post('/projects/{pid}/timeline/edit')
 def edit_timeline(pid:str,edit:TimelineEdit):
     require_private()
@@ -764,14 +804,33 @@ def edit_timeline(pid:str,edit:TimelineEdit):
                 annotation=scene.get('target',{})
                 scene['selected']=edit.action=='select_all' or (edit.action=='select_candidates' and ((annotation.get('id')==target['id'] and annotation.get('label')=='target') if target else scene.get('analysis',{}).get('label')=='candidate'))
                 if not eligible(scene):scene['selected']=False
-                if edit.action=='select_candidates':scene.pop('selection_override',None)
+                if edit.action=='select_candidates':
+                    scene.pop('selection_override',None);scene.pop('manual_face',None)
                 else:scene['selection_override']=scene['selected']
+                if edit.action=='select_all' and not scene.get('manual_face') and scene.get('face_preview',{}).get('suggested_index') is None:scene['selection_override']=False
+            if any(z.get('face_preview') for z in scenes):apply_scene_suggestions(t,target)
             t['auto_selection_initialized']=True
             return save_timeline(pid,t)
         i=next((i for i,x in enumerate(scenes) if x['id']==edit.scene_id),-1)
         if i<0: raise ValueError('Scene not found')
         x=scenes[i];a,b=x['start_frame'],x['end_frame']
-        if edit.action=='select':
+        if edit.action=='face_select':
+            preview=x.get('face_preview',{})
+            if not preview or preview.get('key')!=edit.preview_key:raise ValueError('Preview changed; refresh the scene')
+            if edit.selected is False:
+                x['selected']=False;x['selection_override']=False;x.pop('manual_face',None);x['selected_face']=None
+            else:
+                if not eligible(x):raise ValueError('Split this shot into 0.1–15 seconds first')
+                if edit.face_index is not None:
+                    if not 0<=edit.face_index<len(preview['faces']):raise ValueError('Face not found')
+                    box=preview['faces'][edit.face_index]['box']
+                else:box=edit.face_box
+                if not box or len(box)!=4 or not all(__import__('math').isfinite(v) and 0<=v<=1 for v in box) or box[2]-box[0]<.02 or box[3]-box[1]<.02:raise ValueError('Draw a clear face rectangle')
+                new_face={'frame':preview['frame'],'box':box}
+                if x.get('manual_face')!=new_face:
+                    saved=read_approvals(pid);saved.pop(x['id'],None);atomic_json(approvals_path(pid),saved)
+                x['manual_face']=new_face;x['selected']=True;x['selection_override']=True;x['selected_face']=None
+        elif edit.action=='select':
             if edit.selected is None: raise ValueError('Missing selection')
             if edit.selected and not eligible(x):raise ValueError('Scene must be 0.1–15 seconds; split long shots first')
             x['selected']=edit.selected;x['selection_override']=bool(edit.selected)
@@ -788,6 +847,9 @@ def edit_timeline(pid:str,edit:TimelineEdit):
             x['end_frame']=f;y['start_frame']=f
             x['id']=uuid.uuid4().hex;y['id']=uuid.uuid4().hex
             x.pop('analysis',None);y.pop('analysis',None);x.pop('target',None);y.pop('target',None)
+            for z in (x,y):
+                for key in ('face_preview','manual_face','selected_face','selection_override'):z.pop(key,None)
+                z['selected']=False
         elif edit.action=='merge':
             if i==len(scenes)-1: raise ValueError('No next scene')
             y=scenes[i+1]
@@ -796,6 +858,7 @@ def edit_timeline(pid:str,edit:TimelineEdit):
         else: raise ValueError('Unknown action')
         for scene in scenes:
             if not eligible(scene):scene['selected']=False
+            if edit.action in ('split','merge','boundary') and not scene.get('face_preview'):scene['selected']=False
         return save_timeline(pid,t)
     except HTTPException: raise
     except Exception as e: raise HTTPException(400,str(e))
@@ -806,7 +869,8 @@ def thumbnail(pid:str,sid:str):
     scene=next((x for x in (t or {}).get('scenes',[]) if x['id']==sid),None)
     if not scene: raise HTTPException(404)
     frame=(scene['start_frame']+scene['end_frame']-1)//2
-    p=scene_dir(pid)/(f'{frame}.jpg')
+    key=scene.get('face_preview',{}).get('key')
+    p=scene_dir(pid)/((key or str(frame))+'.jpg')
     archived=project_path(pid)/'thumbnails'/p.name
     if not p.exists() and archived.is_file():shutil.copyfile(archived,p)
     if not p.exists():
@@ -898,7 +962,7 @@ def process_sample(jid,d,src,aud,project_song,pm,project_id,scene_id,timeline_re
         if (d/'target-track.json').is_file():copy_checked(d/'target-track.json',dest/'target-track.json')
         report=out/'face_detection.json'
         if report.is_file(): copy_checked(report,dest/report.name)
-        record={'target_id':json.loads((d/'target-track.json').read_text())['target_id'] if (d/'target-track.json').is_file() else None,'scene_bounds':scene_bounds,'scene_id':scene_id or None,'timeline_revision':timeline_revision or None,'project_id':project_id or None,'created':time.time(),'start':start,'requested_duration':length,'duration':effective,'steps':steps,'cpu_offload':offload,'inference_seconds':inference_seconds,'input_sha256':sha(v),'driving_sha256':sha(a),'output_audio':output_audio,'playback_sha256':sha(playback),'outputs':{name:sha(dest/name) for name in state['files']}}
+        record={'target_id':json.loads((d/'target-track.json').read_text())['target_id'] if (d/'target-track.json').is_file() else None,'manual_face':json.loads((d/'target-track.json').read_text()).get('manual_face') if (d/'target-track.json').is_file() else None,'scene_bounds':scene_bounds,'scene_id':scene_id or None,'timeline_revision':timeline_revision or None,'project_id':project_id or None,'created':time.time(),'start':start,'requested_duration':length,'duration':effective,'steps':steps,'cpu_offload':offload,'inference_seconds':inference_seconds,'input_sha256':sha(v),'driving_sha256':sha(a),'output_audio':output_audio,'playback_sha256':sha(playback),'outputs':{name:sha(dest/name) for name in state['files']}}
         tmp=dest/'complete.partial'; tmp.write_text(json.dumps(record,indent=2)); tmp.replace(dest/'complete.json')
         state['archive_path']=str(dest)
         state['file_sizes']={name:(d/name).stat().st_size for name in state['files']}
@@ -1101,6 +1165,7 @@ def check_candidate(pid,t,scene,jid,name):
     bounds={k:scene[k] for k in ('start_frame','end_frame')}
     reference=read_target(pid)
     if m.get('target_id')!=(reference['id'] if reference else None):raise ValueError('Result belongs to a different target reference; process this scene again')
+    if m.get('manual_face')!=scene.get('manual_face'):raise ValueError('Selected face changed; process this scene again')
     if m.get('scene_id')!=scene['id'] or m.get('scene_bounds')!=bounds: raise ValueError('Result is stale or not linked to this scene')
     if 'comparison' in name.lower() or 'compare' in name.lower(): raise ValueError('Comparison videos cannot replace a scene')
     info=video_info(p);v=t['video']
@@ -1309,7 +1374,8 @@ HTML=r"""<!doctype html><html><head><meta charset=utf-8><meta name=viewport cont
 
 .toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:12px 0}.toolbar label{margin:0}.scene-card{border:1px solid #354258;background:#141d2a;border-radius:10px;overflow:hidden;padding:0;min-width:0}.scene-card.selected{border:2px solid #6bd69b}.scene-card .body{padding:10px}.scene-card h3{margin:0 0 6px;font-size:15px}.scene-card img{width:100%;aspect-ratio:16/9;object-fit:contain;display:block;background:#0b1019;cursor:pointer}.scene-card .badge{font-size:12px;color:#b6c4d8}.scene-card label{margin:8px 0}.scene-card details{font-size:12px;margin-top:8px}.scene-card button{font-size:12px;padding:6px;margin:3px}.scene-card summary,summary{cursor:pointer;color:#a7c7ff}#scenes{grid-template-columns:repeat(auto-fill,minmax(210px,1fr));gap:10px;margin-top:12px}#sceneplayer{max-width:760px;margin:12px auto}#runqueue{background:#187b50;font-weight:bold}#timelinebar button{border-radius:3px} 
 .primary-action{background:#187b50;font-weight:650;padding:11px 16px}.optional-action{background:#27374d}.step-note{color:#b6c4d8;font-size:14px}.step-heading{margin:18px 0 8px;padding-top:12px;border-top:1px solid #354258}.next-action{padding:10px 12px;border-left:3px solid #6bd69b;background:#141d2a}.advanced-tools{margin:10px 0}.advanced-tools>summary{padding:8px 0}.scene-card label{font-weight:550}.scene-card .body>button{background:#27374d}.scene-card .badge{margin-bottom:8px}[hidden]{display:none!important}
-</style></head><body><main><h1>Music Video Lip Sync Studio · TBDub</h1><section><h2>1. Open or create a project</h2><label>1. Select an existing project <select id=projects><option value=''>Quick test (no project)</option></select></label><details id=projectcreation style="margin-top:12px"><summary style="font-weight:600;padding:10px 0">Create a new project (only if needed)</summary><form id=pf><label>Project name <input name=name required maxlength=120></label><label>Full video <input name=video type=file accept='video/*'></label><label>Or video Drive path <input name=video_path type=text></label><label>Master song (optional) <input name=song type=file accept='audio/*'></label><label>Or song Drive path <input name=song_path type=text></label><label>Isolated vocals (optional) <input name=vocals type=file accept='audio/*'></label><label>Or vocals Drive path <input name=vocals_path type=text></label><details class=advanced-tools><summary>Optional: smaller test video</summary><fieldset><legend>Compress on your device before upload</legend><label>Video maximum height <select name=test_height><option value=0>Original resolution</option><option value=360>360p</option><option value=480>480p</option><option value=720>720p</option><option value=1080>1080p</option></select></label><label>Test duration from start <select name=test_seconds><option value=0>Full video</option><option value=15>First 15 seconds</option><option value=30>First 30 seconds</option><option value=60>First 60 seconds</option></select></label><label>Test video bitrate <select name=test_bitrate><option value=0>Original / no local compression</option><option value=0.5>0.5 Mbps</option><option value=1>1 Mbps</option><option value=2 selected>2 Mbps</option><option value=4>4 Mbps</option></select></label><small>Choose a reduced resolution or duration to compress locally before uploading. For example, 30 seconds at 2 Mbps is about 8 MB plus overhead. Test copies use 25 fps browser capture, not frame-exact production footage. Original resolution + full duration uploads the original unchanged. Drive paths use server-side reduction.</small><p id=preflightinfo></p></fieldset></details><button class=primary-action>1. Create project</button></form><p id=pmsg></p><progress id=pprogress hidden style='width:100%'></progress><p id=pdetail></p><button id=pstop type=button hidden>Pause upload</button></details><div id=pinfo></div><details><summary>Previous processing results</summary><div id=history></div></details></section><section id=timelinepanel hidden><h2>2. Identify the singer and analyze scenes</h2><div id=targetpanel style="padding:14px;background:#141d2a;border-radius:8px;margin:12px 0"><h3>Reference photo</h3><p id=targetstatus>Upload one clear portrait of the singer.</p><form id=targetform><label>Reference photo <input id=targetphoto name=photo type=file accept="image/jpeg,image/png,image/webp" required></label><button id=targetsubmit class=primary-action type=submit>2. Analyze scenes using this photo</button></form><img id=targetpreview hidden alt="Saved reference photo" style="max-width:180px;max-height:180px;object-fit:contain;margin-top:8px"><p id=targetmessage aria-live=polite></p></div><p id=nextstep class=next-action aria-live=polite>Upload the singer photo to begin.</p><details class=advanced-tools><summary>Optional: detection settings and refresh</summary><p class=step-note>Use these only if automatic detection needs correction, or if you want to analyze without a reference photo.</p><label>Cut sensitivity <select id=detectmode><option value=balanced>Balanced (music video)</option><option value=conservative>Fewer cuts</option><option value=sensitive>More cuts</option></select></label><div class=toolbar><button id=detect class=optional-action type=button>Analyze scenes</button><button id=redetect class=optional-action type=button>Re-detect scene boundaries</button><button id=reloadtimeline class=optional-action type=button>Refresh view</button></div></details><progress id=analysisprogress hidden></progress><p id=tmsg></p><div id=selectiontools hidden><h2 class=step-heading>3. Review selected scenes</h2><p class=step-note>Suggested scenes are checked automatically after analysis. Check or uncheck any eligible scene before processing.</p><details class=advanced-tools><summary>Optional: bulk selection and filter</summary><div class=toolbar><button id=selectsuggested class=optional-action type=button>Reset to suggestions</button><button id=selectall class=optional-action type=button>Select all eligible</button><button id=selectnone class=optional-action type=button>Clear selection</button><label><input id=onlysuggested type=checkbox> Show suggested only</label></div></details></div><div id=sceneplayer hidden><video id=sourceplayer controls playsinline preload=none></video><p id=previewlabel></p></div><div id=timelinebar style='display:flex;min-height:26px;overflow:hidden'></div><div id=scenes class=grid></div><div id=processingstep hidden><h2 class=step-heading>4. Process selected scenes</h2><div class=toolbar><button type=button id=runqueue class=primary-action>4. Process selected scenes</button><button type=button id=resumequeue class=optional-action hidden>Resume unfinished scenes</button><button type=button id=cancelqueue class=optional-action hidden>Stop processing</button></div><p id=qmsg aria-live=polite></p><details id=queuedetails class=advanced-tools><summary>Optional: detailed processing status</summary><div id=qitems></div></details></div></section><section id=reviewpanel hidden><h2>5. Review and approve results</h2><p class=step-note>Compare the result with the original, then approve the version you want to use.</p><div id=reviewlist></div><details class=advanced-tools><summary>Optional: refresh results</summary><button id=reloadreview class=optional-action type=button>Refresh results</button></details><h2 class=step-heading>6. Export final video</h2><details class=advanced-tools><summary>Optional: export settings</summary><label><input id=allowfallback type=checkbox> Allow selected but unapproved scenes to remain original</label><label><input id=deliverymp4 type=checkbox checked> Also create publishing MP4 (H.264 / AAC)</label></details><button id=exportmaster class=primary-action type=button>6. Export final video</button><button id=stopexport class=optional-action type=button hidden>Cancel export</button><p id=exportmsg></p><div id=exportfiles></div></section><section><details><summary>Optional: advanced inference settings and single-clip test</summary><p class=step-note>For a quick test, choose a short singing shot. Project processing uses the selected scenes above.</p><h2>Input and settings</h2><form id=f method="post" enctype="multipart/form-data" action="/start">
+.face-thumb{position:relative;background:#0b1019}.face-thumb img{width:100%;height:auto;aspect-ratio:auto;display:block;cursor:default}.face-layer{position:absolute;inset:0;pointer-events:none}.face-box{position:absolute;padding:0!important;margin:0!important;border:2px solid #ff5252!important;background:transparent!important;border-radius:2px!important;pointer-events:auto;cursor:pointer;min-width:0;min-height:0}.face-box.chosen{border-color:#45e77b!important;background:#45e77b20!important}.face-box:focus-visible{outline:2px solid white}.face-thumb.drawing{cursor:crosshair;touch-action:none}.face-thumb.drawing .face-box{pointer-events:none}.face-draw{position:absolute;border:2px dashed #45e77b;pointer-events:none}.face-help{font-size:12px;color:#b6c4d8;margin:6px 0}.scene-card .face-thumb img{object-fit:contain}
+</style></head><body><main><h1>Music Video Lip Sync Studio · TBDub</h1><section><h2>1. Open or create a project</h2><label>1. Select an existing project <select id=projects><option value=''>Quick test (no project)</option></select></label><details id=projectcreation style="margin-top:12px"><summary style="font-weight:600;padding:10px 0">Create a new project (only if needed)</summary><form id=pf><label>Project name <input name=name required maxlength=120></label><label>Full video <input name=video type=file accept='video/*'></label><label>Or video Drive path <input name=video_path type=text></label><label>Master song (optional) <input name=song type=file accept='audio/*'></label><label>Or song Drive path <input name=song_path type=text></label><label>Isolated vocals (optional) <input name=vocals type=file accept='audio/*'></label><label>Or vocals Drive path <input name=vocals_path type=text></label><details class=advanced-tools><summary>Optional: smaller test video</summary><fieldset><legend>Compress on your device before upload</legend><label>Video maximum height <select name=test_height><option value=0>Original resolution</option><option value=360>360p</option><option value=480>480p</option><option value=720>720p</option><option value=1080>1080p</option></select></label><label>Test duration from start <select name=test_seconds><option value=0>Full video</option><option value=15>First 15 seconds</option><option value=30>First 30 seconds</option><option value=60>First 60 seconds</option></select></label><label>Test video bitrate <select name=test_bitrate><option value=0>Original / no local compression</option><option value=0.5>0.5 Mbps</option><option value=1>1 Mbps</option><option value=2 selected>2 Mbps</option><option value=4>4 Mbps</option></select></label><small>Choose a reduced resolution or duration to compress locally before uploading. For example, 30 seconds at 2 Mbps is about 8 MB plus overhead. Test copies use 25 fps browser capture, not frame-exact production footage. Original resolution + full duration uploads the original unchanged. Drive paths use server-side reduction.</small><p id=preflightinfo></p></fieldset></details><button class=primary-action>1. Create project</button></form><p id=pmsg></p><progress id=pprogress hidden style='width:100%'></progress><p id=pdetail></p><button id=pstop type=button hidden>Pause upload</button></details><div id=pinfo></div><details><summary>Previous processing results</summary><div id=history></div></details></section><section id=timelinepanel hidden><h2>2. Identify the singer and analyze scenes</h2><div id=targetpanel style="padding:14px;background:#141d2a;border-radius:8px;margin:12px 0"><h3>Reference photo</h3><p id=targetstatus>Upload one clear portrait of the singer.</p><form id=targetform><label>Reference photo <input id=targetphoto name=photo type=file accept="image/jpeg,image/png,image/webp" required></label><button id=targetsubmit class=primary-action type=submit>2. Analyze scenes using this photo</button></form><img id=targetpreview hidden alt="Saved reference photo" style="max-width:180px;max-height:180px;object-fit:contain;margin-top:8px"><p id=targetmessage aria-live=polite></p></div><p id=nextstep class=next-action aria-live=polite>Upload the singer photo to begin.</p><details class=advanced-tools><summary>Optional: detection settings and refresh</summary><p class=step-note>Use these only if automatic detection needs correction, or if you want to analyze without a reference photo.</p><label>Cut sensitivity <select id=detectmode><option value=balanced>Balanced (music video)</option><option value=conservative>Fewer cuts</option><option value=sensitive>More cuts</option></select></label><div class=toolbar><button id=detect class=optional-action type=button>Analyze scenes</button><button id=redetect class=optional-action type=button>Re-detect scene boundaries</button><button id=reloadtimeline class=optional-action type=button>Refresh view</button></div></details><progress id=analysisprogress hidden></progress><p id=tmsg></p><div id=selectiontools hidden><h2 class=step-heading>3. Review selected scenes</h2><p class=step-note>Green face = included. Red face = excluded. Click a face to include or remove it. Select one face per shot.</p><details class=advanced-tools><summary>Optional: bulk selection and filter</summary><div class=toolbar><button id=selectsuggested class=optional-action type=button>Reset to suggestions</button><button id=selectnone class=optional-action type=button>Clear selection</button><label><input id=onlysuggested type=checkbox> Show suggested only</label></div></details></div><div id=sceneplayer hidden><video id=sourceplayer controls playsinline preload=none></video><p id=previewlabel></p></div><div id=timelinebar style='display:flex;min-height:26px;overflow:hidden'></div><div id=scenes class=grid></div><div id=processingstep hidden><h2 class=step-heading>4. Process selected scenes</h2><div class=toolbar><button type=button id=runqueue class=primary-action>4. Process selected scenes</button><button type=button id=resumequeue class=optional-action hidden>Resume unfinished scenes</button><button type=button id=cancelqueue class=optional-action hidden>Stop processing</button></div><p id=qmsg aria-live=polite></p><details id=queuedetails class=advanced-tools><summary>Optional: detailed processing status</summary><div id=qitems></div></details></div></section><section id=reviewpanel hidden><h2>5. Review and approve results</h2><p class=step-note>Compare the result with the original, then approve the version you want to use.</p><div id=reviewlist></div><details class=advanced-tools><summary>Optional: refresh results</summary><button id=reloadreview class=optional-action type=button>Refresh results</button></details><h2 class=step-heading>6. Export final video</h2><details class=advanced-tools><summary>Optional: export settings</summary><label><input id=allowfallback type=checkbox> Allow selected but unapproved scenes to remain original</label><label><input id=deliverymp4 type=checkbox checked> Also create publishing MP4 (H.264 / AAC)</label></details><button id=exportmaster class=primary-action type=button>6. Export final video</button><button id=stopexport class=optional-action type=button hidden>Cancel export</button><p id=exportmsg></p><div id=exportfiles></div></section><section><details><summary>Optional: advanced inference settings and single-clip test</summary><p class=step-note>For a quick test, choose a short singing shot. Project processing uses the selected scenes above.</p><h2>Input and settings</h2><form id=f method="post" enctype="multipart/form-data" action="/start">
 <input type=hidden name=project_id id=projectid><input type=hidden name=scene_id id=sceneid><input type=hidden name=timeline_revision id=tlrev><p id=chosen></p><button type=button id=manual>Use manual interval</button><label>Video upload <input type=file name=video accept="video/*"></label><label>Or Google Drive path (protected mode only) <input type=text name=video_path placeholder="/content/drive/MyDrive/video.mp4"></label>
 <label>Target audio / isolated vocals (optional) <input type=file name=vocals accept="audio/*"></label><label>Or vocals Drive path (protected mode only) <input type=text name=vocals_path placeholder="/content/drive/MyDrive/vocals.wav"></label>
 <div class=grid><label>Start (seconds)<br><input type=number name=start value=0 min=0 step=0.01 required></label><label>Maximum duration (seconds; auto-shortened to fit audio)<br><input type=number name=length value=6 min=0.1 max=15 step=0.01 required></label><label>Student steps<br><select name=steps><option>2</option><option>4</option><option>8</option></select></label></div>
@@ -1345,7 +1411,7 @@ setInterval(loadQueue,3000);
 
 function manual(){ $('sceneid').value='';$('tlrev').value='';$('chosen').textContent='Manual interval';for(const name of ['start','length'])$('f').elements[name].readOnly=false; }
 $('manual').onclick=manual;
-async function loadTimeline(){const id=$('projectid').value;configuredTarget=false;activeTargetId=null;$('targetmessage').textContent='';$('targetpreview').hidden=true;$('sourceplayer').pause();$('sceneplayer').hidden=true;$('timelinepanel').hidden=!id;timelineData=null;$('scenes').replaceChildren();$('timelinebar').replaceChildren();manual();if(!id)return;try{const r=await fetch('/projects/'+id+'/timeline');const t=await r.json();if(!r.ok)throw Error(t.detail);if(id!==$('projectid').value)return;timelineData=t;await loadTarget();renderTimeline();loadReview()}catch(e){$('tmsg').textContent=String(e)}}
+async function loadTimeline(){const id=$('projectid').value;configuredTarget=false;activeTargetId=null;$('targetmessage').textContent='';$('targetpreview').hidden=true;$('sourceplayer').pause();$('sceneplayer').hidden=true;$('timelinepanel').hidden=!id;timelineData=null;manual();if(!id){$('scenes').replaceChildren();$('timelinebar').replaceChildren();return;}try{const r=await fetch('/projects/'+id+'/timeline');const t=await r.json();if(!r.ok)throw Error(t.detail);if(id!==$('projectid').value)return;timelineData=t;await loadTarget();renderTimeline();loadReview()}catch(e){$('tmsg').textContent=String(e)}}
 
 let previewEnd=0,previewProject='',thumbGeneration=0,analysisPolling=false,analysisWasRunning=false;
 let configuredTarget=false,activeTargetId=null;
@@ -1389,38 +1455,112 @@ function updateSceneStatus(){
  const items=queueData?.queue?.items||[];
  for(const card of $('scenes').children){const item=items.find(x=>x.scene_id===card.dataset.sid);const e=card.querySelector('.qstate');if(e)e.textContent=item?(' · '+item.status):''}
 }
+
+let faceThumbCache=new Map(),faceEditBusy=false,renderedProject='';
+function getFaceThumb(pid,x){
+ const key=pid+'/'+x.id+'/'+(x.face_preview?.key||'legacy');
+ if(!faceThumbCache.has(key)){
+  const promise=fetch('/projects/'+pid+'/thumb/'+x.id+'?image='+encodeURIComponent(x.face_preview?.key||'legacy')).then(r=>{if(!r.ok)throw Error('HTTP '+r.status);return r.blob()}).then(b=>URL.createObjectURL(b)).catch(e=>{faceThumbCache.delete(key);throw e});
+  faceThumbCache.set(key,promise);
+ }
+ return faceThumbCache.get(key);
+}
+function positionFace(el,box){el.style.left=box[0]*100+'%';el.style.top=box[1]*100+'%';el.style.width=(box[2]-box[0])*100+'%';el.style.height=(box[3]-box[1])*100+'%'}
+function faceOverlap(a,b){const area=Math.max(0,Math.min(a[2],b[2])-Math.max(a[0],b[0]))*Math.max(0,Math.min(a[3],b[3])-Math.max(a[1],b[1]));return area/Math.max(1e-9,(a[2]-a[0])*(a[3]-a[1])+(b[2]-b[0])*(b[3]-b[1])-area)}
+async function chooseSceneFace(x,index,box,selected){
+ if(faceEditBusy||!timelineData||queueData?.active)return;
+ faceEditBusy=true;
+ const pid=$('projectid').value;
+ try{
+  const t=await postJSON('/projects/'+pid+'/timeline/edit',{revision:timelineData.revision,action:'face_select',scene_id:x.id,selected,face_index:index,face_box:box,preview_key:x.face_preview.key});
+  if(pid!==$('projectid').value)return;
+  timelineData=t;renderTimeline();loadReview();
+ }catch(e){$('tmsg').textContent=String(e)}
+ finally{faceEditBusy=false}
+}
+function updateFaceLayer(card,x,eligible){
+ const layer=card.querySelector('.face-layer'),preview=x.face_preview;
+ layer.replaceChildren();
+ if(!preview)return;
+ let manual=x.selected?x.manual_face:null,manualIndex=-1;
+ if(manual&&manual.frame===preview.frame){
+  let best=.35;
+  preview.faces.forEach((f,i)=>{const overlap=faceOverlap(f.box,manual.box);if(overlap>best){best=overlap;manualIndex=i}});
+ }
+ preview.faces.forEach((f,i)=>{
+  const selected=!!x.selected&&(manual?manualIndex===i:x.selected_face===i);
+  const el=document.createElement('button');el.type='button';el.className='face-box'+(selected?' chosen':'');el.disabled=!eligible;el.title=selected?'Remove this face':'Include this face';el.setAttribute('aria-label',el.title+' '+(i+1));el.setAttribute('aria-pressed',String(selected));positionFace(el,f.box);el.onclick=e=>{e.stopPropagation();chooseSceneFace(x,i,null,!selected)};layer.append(el)
+ });
+ if(manual&&manual.frame===preview.frame&&manualIndex<0){
+  const el=document.createElement('button');el.type='button';el.className='face-box chosen';el.title='Remove manually drawn face';el.setAttribute('aria-label',el.title);positionFace(el,manual.box);el.onclick=()=>chooseSceneFace(x,null,null,false);layer.append(el)
+ }
+}
+function createFaceCard(pid,x){
+ const card=document.createElement('article');card.className='scene-card';card.dataset.sid=x.id;
+ const wrap=document.createElement('div');wrap.className='face-thumb';
+ const img=document.createElement('img');img.alt='Scene thumbnail';img.loading='lazy';
+ const layer=document.createElement('div');layer.className='face-layer';wrap.append(img,layer);
+ const body=document.createElement('div');body.className='body';
+ const title=document.createElement('h3'),badge=document.createElement('div');badge.className='badge';
+ const label=document.createElement('span');label.className='face-label';const status=document.createElement('span');status.className='qstate';badge.append(label,status);
+ const help=document.createElement('p');help.className='face-help';
+ const preview=document.createElement('button');preview.textContent='▶ Preview';preview.className='scene-preview';
+ const draw=document.createElement('button');draw.type='button';draw.textContent='Draw face';draw.className='scene-draw';
+ const adv=document.createElement('details'),sum=document.createElement('summary');sum.textContent='Optional: edit or retry scene';adv.append(sum);
+ const detail=document.createElement('p');detail.className='frame-detail';
+ const frame=document.createElement('input');frame.type='number';frame.step='1';frame.style.width='100%';
+ for(const [name,act] of [['Split','split'],['Move end','boundary'],['Merge next','merge']]){const z=document.createElement('button');z.textContent=name;z.dataset.action=act;adv.append(z)}
+ const retry=document.createElement('button');retry.textContent='Process this scene only / retry';retry.className='scene-retry';adv.append(detail,frame,retry);
+ body.append(title,badge,help,preview,draw,adv);card.append(wrap,body);
+ card._ui={wrap,img,layer,title,label,help,preview,draw,adv,detail,frame,retry};
+ return card;
+}
+function bindDraw(card,x,eligible){
+ const {wrap,img,draw,layer}=card._ui;
+ let origin=null,rect=null;
+ function clear(){origin=null;rect?.remove();rect=null;wrap.classList.remove('drawing');draw.textContent='Draw face'}
+ draw.disabled=!eligible||!x.face_preview;
+ draw.onclick=()=>{if(wrap.classList.contains('drawing'))clear();else{wrap.classList.add('drawing');draw.textContent='Cancel drawing'}};
+ function point(e){const r=img.getBoundingClientRect();return [Math.max(0,Math.min(1,(e.clientX-r.left)/Math.max(1,r.width))),Math.max(0,Math.min(1,(e.clientY-r.top)/Math.max(1,r.height)))]}
+ wrap.onpointerdown=e=>{if(!wrap.classList.contains('drawing')||!img.complete||!img.naturalWidth)return;e.preventDefault();origin=point(e);rect=document.createElement('div');rect.className='face-draw';layer.append(rect);wrap.setPointerCapture(e.pointerId)};
+ wrap.onpointermove=e=>{if(!origin)return;const p=point(e);positionFace(rect,[Math.min(origin[0],p[0]),Math.min(origin[1],p[1]),Math.max(origin[0],p[0]),Math.max(origin[1],p[1])])};
+ wrap.onpointerup=e=>{if(!origin)return;const p=point(e),box=[Math.min(origin[0],p[0]),Math.min(origin[1],p[1]),Math.max(origin[0],p[0]),Math.max(origin[1],p[1])];clear();if(box[2]-box[0]>=.02&&box[3]-box[1]>=.02)chooseSceneFace(x,null,box,true)};
+ wrap.onpointercancel=clear;
+}
 function renderTimeline(){
- const t=timelineData;const generation=++thumbGeneration;$('scenes').hidden=false;$('timelinebar').hidden=false;$('scenes').replaceChildren();$('timelinebar').replaceChildren();
+ const t=timelineData,pid=$('projectid').value,generation=++thumbGeneration;
+ $('scenes').hidden=false;$('timelinebar').hidden=false;
+ if(renderedProject!==pid){$('scenes').replaceChildren();renderedProject=pid;for(const [key,promise] of faceThumbCache)if(!key.startsWith(pid+'/')){promise.then(URL.revokeObjectURL).catch(()=>{});faceThumbCache.delete(key)}}
+ $('timelinebar').replaceChildren();
  $('detect').textContent=t?'Refresh face annotations':'Analyze scenes without a reference';$('detect').disabled=false;
  $('redetect').disabled=!t;$('selectiontools').hidden=!t;$('processingstep').hidden=!t;
- if(!t){$('nextstep').textContent=configuredTarget?'Click Detect scenes to find shots and annotate the singer.':'Upload a reference photo above. Detection starts automatically.';$('tmsg').textContent='No scenes yet.';return}
- const rate=t.video.fps_num/t.video.fps_den,pid=$('projectid').value,selected=t.scenes.filter(x=>x.selected).length,suggested=t.scenes.filter(x=>configuredTarget?x.target?.label==='target':x.analysis?.label==='candidate').length;
+ if(!t){$('scenes').replaceChildren();$('nextstep').textContent='Upload a reference photo to analyze scenes.';$('tmsg').textContent='No scenes yet.';return}
+ const rate=t.video.fps_num/t.video.fps_den,selected=t.scenes.filter(x=>x.selected).length,suggested=t.scenes.filter(x=>configuredTarget?x.target?.label==='target':x.analysis?.label==='candidate').length;
+ const missing=t.scenes.some(x=>!x.face_preview);
  $('tmsg').textContent=t.scenes.length+' shots · '+suggested+' suggested · '+selected+' selected';
- $('nextstep').textContent=!configuredTarget?'Upload the singer reference photo above, or select scenes manually.':selected?'Step 3: check the selection below, then use step 4 to process.':suggested?'No scenes selected. Select manually or click Reset to suggestions.':'No confident sampled matches. You can still select scenes manually; the target is checked frame by frame before inference.';
+ $('nextstep').textContent=missing?'Some scenes need the new interactive previews. Open Optional detection settings and click Refresh face annotations once.':selected?'Step 3: click red or green face boxes to change your selection, then process.':'Click a face to select it, or use Draw face when none was detected.';
  $('runqueue').textContent='4. Process '+selected+' selected scene'+(selected===1?'':'s');$('runqueue').disabled=!selected||!!queueData?.active;
- let pending=[];
+ const old=new Map([...$('scenes').children].map(el=>[el.dataset.sid,el])),keep=new Set();
  for(const [i,x] of t.scenes.entries()){
-  const dur=(x.end_frame-x.start_frame)/rate;
-  let b=document.createElement('button');b.style.flexGrow=x.end_frame-x.start_frame;b.style.flexBasis='0';b.style.minWidth='2px';b.style.padding='0';b.style.background=x.selected?'#518c69':'#41577b';b.title='Scene '+(i+1);b.onclick=()=>previewScene(x);$('timelinebar').append(b);
+  const dur=(x.end_frame-x.start_frame)/rate,eligible=dur>=.1&&dur<=15;
+  const b=document.createElement('button');b.style.flexGrow=x.end_frame-x.start_frame;b.style.flexBasis='0';b.style.minWidth='2px';b.style.padding='0';b.style.background=x.selected?'#518c69':'#41577b';b.title='Scene '+(i+1);b.onclick=()=>previewScene(x);$('timelinebar').append(b);
   if($('onlysuggested').checked&&!(configuredTarget?x.target?.label==='target':x.analysis?.label==='candidate'))continue;
-  const card=document.createElement('article');card.className='scene-card'+(x.selected?' selected':'');card.dataset.sid=x.id;
-  const img=document.createElement('img');img.alt='Preview loading';img.onclick=()=>previewScene(x);img.loading='lazy';pending.push([img,x.id]);
-  const body=document.createElement('div');body.className='body';const title=document.createElement('h3');title.textContent='Scene '+(i+1)+' · '+dur.toFixed(2)+'s';
-  const badge=document.createElement('div');badge.className='badge';const labels={candidate:'Suggested · visible face',multiple:'Review · multiple faces',review:'Review · intermittent face / duration',no_face:'No face detected',unknown:'Analysis unavailable'};badge.textContent=configuredTarget?({target:'Target matched',review:'Target uncertain · review',absent:'Target not detected'}[x.target?.label]||'Target not annotated'):labels[x.analysis?.label]||'Not analyzed';
-  const status=document.createElement('span');status.className='qstate';badge.append(status);
-  const choice=document.createElement('input');choice.type='checkbox';choice.checked=x.selected;choice.disabled=dur>15||dur<.1;choice.title=choice.disabled?'Scene must be 0.1–15 seconds. Split long shots.':'Manual selection; recommendations are advisory.';choice.onchange=()=>editScene(x,'select',null,choice.checked);
-  const label=document.createElement('label');label.append(choice,dur>15?' Split long shot first':' Include in processing');
-  const preview=document.createElement('button');preview.textContent='▶ Preview';preview.onclick=()=>previewScene(x);
-  const retry=document.createElement('button');retry.textContent='Process this scene only / retry';retry.disabled=dur>15||dur<.1;retry.onclick=()=>startQueue('scene',x.id);
-  const adv=document.createElement('details'),sum=document.createElement('summary');sum.textContent='Optional: edit or retry scene';adv.append(sum);
-  const detail=document.createElement('p');detail.textContent='Frames '+x.start_frame+'–'+(x.end_frame-1);
-  const frame=document.createElement('input');frame.type='number';frame.step='1';frame.value=Math.floor((x.start_frame+x.end_frame)/2);frame.style.width='100%';
-  for(const [name,act] of [['Split','split'],['Move end','boundary'],['Merge next','merge']]){let z=document.createElement('button');z.textContent=name;z.disabled=act!=='split'&&i===t.scenes.length-1;z.onclick=()=>editScene(x,act,act==='merge'?null:Number(frame.value));adv.append(z)}
-  adv.append(detail,frame,retry);
-  body.append(title,badge,label,preview,adv);card.append(img,body);$('scenes').append(card)
+  const card=old.get(x.id)||createFaceCard(pid,x);keep.add(x.id);card.classList.toggle('selected',!!x.selected);
+  const ui=card._ui;ui.title.textContent='Scene '+(i+1)+' · '+dur.toFixed(2)+'s';
+  ui.label.textContent=x.selected?'Selected':configuredTarget?({target:'Suggested',review:'Uncertain match',absent:'No reference match'}[x.target?.label]||'Not annotated'):'Not selected';
+  ui.help.textContent=!eligible?'Split long shots before processing.':!x.face_preview?'Refresh face annotations to enable face selection.':x.selected?'Click green to remove, or red to select another face.':x.face_preview.faces.length?'Click a red face to include it.':'No face detected. Draw a rectangle around the face.';
+  const imageKey=x.face_preview?.key||'legacy';
+  if(card.dataset.imageKey!==imageKey){
+   card.dataset.imageKey=imageKey;ui.img.alt='Loading preview';
+   getFaceThumb(pid,x).then(url=>{if(card.dataset.imageKey===imageKey){ui.img.src=url;ui.img.alt='Scene preview'}}).catch(()=>{if(card.dataset.imageKey===imageKey){ui.img.alt='Preview unavailable';delete card.dataset.imageKey}});
+  }
+  updateFaceLayer(card,x,eligible);bindDraw(card,x,eligible);
+  ui.preview.onclick=()=>previewScene(x);ui.retry.disabled=!eligible||!x.selected;ui.retry.onclick=()=>startQueue('scene',x.id);
+  ui.detail.textContent='Frames '+x.start_frame+'–'+(x.end_frame-1);if(document.activeElement!==ui.frame)ui.frame.value=Math.floor((x.start_frame+x.end_frame)/2);
+  for(const z of ui.adv.querySelectorAll('[data-action]')){const act=z.dataset.action;z.disabled=act!=='split'&&i===t.scenes.length-1;z.onclick=()=>editScene(x,act,act==='merge'?null:Number(ui.frame.value))}
+  if(!card.isConnected)$('scenes').append(card);
  }
- // Sequential request for legacy thumbnails, avoiding lock collisions; cached thumbnails are immediate.
- (async()=>{for(const [img,id] of pending){if(generation!==thumbGeneration)return;try{const r=await fetch('/projects/'+pid+'/thumb/'+id+'?revision='+encodeURIComponent(t.revision));if(!r.ok)throw Error('HTTP '+r.status);const blob=await r.blob();if(generation!==thumbGeneration)return;const u=URL.createObjectURL(blob);img.onload=()=>URL.revokeObjectURL(u);img.src=u;img.alt='Scene preview'}catch(e){img.alt='Preview unavailable · click Refresh after processing'}}})();
+ for(const [id,card] of old)if(!keep.has(id))card.remove();
  updateSceneStatus();
 }
 async function requestAnalysis(redetect=false){
@@ -1433,14 +1573,14 @@ async function pollAnalysis(){
  const pid=$('projectid').value;if(!pid||analysisPolling)return;analysisPolling=true;
  try{const p=await jsonReq('/projects/'+pid+'/analysis');if(pid!==$('projectid').value)return;
  const bar=$('analysisprogress');bar.hidden=p.status!=='running';
- if(p.status==='running'){ $('selectiontools').hidden=true;$('processingstep').hidden=true;$('scenes').hidden=true;$('timelinebar').hidden=true;$('nextstep').textContent='Step 2: analyzing video. Review the selection when analysis finishes.';analysisWasRunning=true;$('detect').disabled=true;$('redetect').disabled=true;$('tmsg').textContent=p.stage+(p.total?' · '+p.done+'/'+p.total:'');if(p.total){bar.max=p.total;bar.value=p.done}else bar.removeAttribute('value')}
+ if(p.status==='running'){ $('selectiontools').hidden=true;$('processingstep').hidden=true;$('nextstep').textContent='Step 2: analyzing video. Review the selection when analysis finishes.';analysisWasRunning=true;$('detect').disabled=true;$('redetect').disabled=true;$('tmsg').textContent=p.stage+(p.total?' · '+p.done+'/'+p.total:'');if(p.total){bar.max=p.total;bar.value=p.done}else bar.removeAttribute('value')}
  else if(analysisWasRunning){$('scenes').hidden=false;$('timelinebar').hidden=false;$('selectiontools').hidden=!timelineData;$('processingstep').hidden=!timelineData;analysisWasRunning=false;$('detect').disabled=false;$('redetect').disabled=false;if(p.status==='complete')await loadTimeline();else $('tmsg').textContent=p.error||'Analysis stopped'}
  }catch(e){}finally{analysisPolling=false}
 }
 $('detect').onclick=()=>requestAnalysis(false);$('redetect').onclick=()=>requestAnalysis(true);
 $('onlysuggested').onchange=renderTimeline;
 $('selectsuggested').onclick=()=>editScene({id:''},'select_candidates');
-$('selectall').onclick=()=>editScene({id:''},'select_all');
+
 $('selectnone').onclick=()=>editScene({id:''},'select_none');
 setInterval(pollAnalysis,1500);
 function openScene(x){const t=timelineData,rate=t.video.fps_num/t.video.fps_den,len=(x.end_frame-x.start_frame)/rate;if(len>15||len<0.1){$('tmsg').textContent='Split this scene before inference (0.1–15 seconds).';return}$('sceneid').value=x.id;$('tlrev').value=t.revision;for(const [name,value] of [['start',x.start_frame/rate],['length',len]]){let el=$('f').elements[name];el.value=value.toFixed(2);el.readOnly=true}$('chosen').textContent='Selected timeline scene: frames '+x.start_frame+'–'+(x.end_frame-1);$('f').scrollIntoView({behavior:'smooth'})}
