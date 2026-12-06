@@ -13,7 +13,10 @@ from .project import Project
 from .queue import GenerationQueue
 from .comfy import Comfy
 from .workflows import Workflows
-from .store import identifier
+from .store import identifier, atomic_json, digest
+from .pipeline import Pipeline
+import json
+from collections import deque
 
 def create_app(root,work,comfy_root,password):
     if len(password)<16: raise ValueError("Require a password of at least 16 characters")
@@ -25,6 +28,33 @@ def create_app(root,work,comfy_root,password):
     app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
     lock=threading.Lock()
     basic=HTTPBasic(auto_error=False)
+    pipeline=Pipeline(project,workflows,queue,work)
+    operation=threading.Lock()
+    state={"status":"idle"}
+    logs=deque(maxlen=400)
+    comfy.log=lambda message: logs.append(str(message))
+
+    def config(pid):
+        return json.loads((project.project(pid)/'generation.json').read_text())
+
+    def launch(pid,kind,fn):
+        if not operation.acquire(blocking=False): raise HTTPException(409,'Operation already active')
+        state.clear(); state.update(status='running',project=pid,kind=kind)
+        def worker():
+            try:
+                result=fn()
+                if isinstance(result,dict):
+                    statuses=[i['status'] for i in result['items']]
+                    state.update(status='complete' if all(x=='complete' for x in statuses) else 'incomplete')
+                else: state.update(status='complete',export=result.parent.name)
+            except Exception as exc:
+                logs.append(str(exc)); state.update(status='failed',error=str(exc))
+            finally: operation.release()
+        threading.Thread(target=worker,daemon=True).start()
+        return dict(state)
+
+    def ensure_idle():
+        if operation.locked(): raise HTTPException(409,'Wait for active operation to finish')
 
     @app.middleware("http")
     async def auth(request,call_next):
@@ -84,7 +114,9 @@ def create_app(root,work,comfy_root,password):
                     if count>1024**3: raise HTTPException(413,"Asset exceeds 1 GiB")
                     out.write(chunk)
             def persist():
-                with lock: return project.asset(pid,role,path)
+                with lock:
+                    ensure_idle()
+                    return project.asset(pid,role,path)
             return await run_in_threadpool(persist)
 
     @app.get("/api/projects/{pid}/assets/{role}")
@@ -94,6 +126,7 @@ def create_app(root,work,comfy_root,password):
     @app.post("/api/projects/{pid}/timeline")
     def timeline(pid:str,data:dict):
         with lock:
+            ensure_idle()
             if "scenes" in data: return project.save_scenes(pid,data["scenes"])
             seconds=float(data.get("seconds",5))
             if not .5<=seconds<=60: raise ValueError("Scene length must be .5–60 seconds")
@@ -108,9 +141,58 @@ def create_app(root,work,comfy_root,password):
         queue.cancel()
         return {"requested":True}
 
+    @app.post("/api/workflows")
+    def register(data:dict):
+        with lock:
+            ensure_idle()
+            return {"version":workflows.register(data["mode"],data["graph"],data["bindings"],data["output_node"],data["provenance"])}
+
+    @app.get("/api/projects/{pid}/config")
+    def get_config(pid:str):
+        p=project.project(pid)/"generation.json"
+        return config(pid) if p.exists() else {}
+
+    @app.post("/api/projects/{pid}/config")
+    def save_config(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            project.read(pid)
+            for mode in ("flux","a2v","i2v"):
+                if mode in data: workflows.load(mode,data[mode])
+            atomic_json(project.project(pid)/"generation.json",data)
+            return data
+
+    @app.post("/api/projects/{pid}/generate/{kind}")
+    def generate(pid:str,kind:str,data:dict):
+        if kind not in ("image","video"): raise ValueError("Invalid generation kind")
+        with lock:
+            project.read(pid)
+            c=config(pid)
+            return launch(pid,kind,lambda:pipeline.generate(pid,kind,c,data.get("scenes"),data.get("force",False) is True))
+
+    @app.post("/api/projects/{pid}/export")
+    def export(pid:str,data:dict):
+        height=int(data.get("height",1080))
+        if height not in (720,1080,2160): raise ValueError("Invalid resolution")
+        with lock:
+            c=config(pid)
+            return launch(pid,"export",lambda:pipeline.export(pid,c,height))
+
+    @app.get("/api/projects/{pid}/exports/{eid}")
+    def download(pid:str,eid:str):
+        folder=project.project(pid)/"exports"/identifier(eid)
+        record=json.loads((folder/"complete.json").read_text())
+        path=folder/"music_video.mp4"
+        if digest(path)!=record["sha256"]: raise ValueError("Corrupt export")
+        return FileResponse(path,media_type="video/mp4")
+
+    @app.get("/api/operation")
+    def operation_status():
+        return {**state,"logs":list(logs)}
+
     @app.get("/api/health")
     def health():
-        return {"status":"ok","generation_active":queue.lock.locked(),"workflow_automation":"not connected"}
+        return {"status":"ok","generation_active":queue.lock.locked(),"workflow_automation":"registered graphs required","operation_active":operation.locked()}
 
     return app
 
