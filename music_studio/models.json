@@ -1,0 +1,63 @@
+{
+  "status": "candidate; live metadata and GPU validation required",
+  "profiles": {
+    "flux": [
+      {
+        "repo": "Comfy-Org/Flux-2-Dev",
+        "file": "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors",
+        "revision": "be27b9cf1b7212b3a281c2abbd9ecf6985242bb8",
+        "target": "diffusion_models/flux2_dev_fp8mixed.safetensors"
+      },
+      {
+        "repo": "Comfy-Org/Flux-2-Dev",
+        "file": "split_files/text_encoders/mistral_3_small_flux2_fp8.safetensors",
+        "revision": "be27b9cf1b7212b3a281c2abbd9ecf6985242bb8",
+        "target": "text_encoders/mistral_3_small_flux2_fp8.safetensors"
+      },
+      {
+        "repo": "Comfy-Org/Flux-2-Dev",
+        "file": "split_files/vae/flux2-vae.safetensors",
+        "revision": "be27b9cf1b7212b3a281c2abbd9ecf6985242bb8",
+        "target": "vae/flux2-vae.safetensors"
+      }
+    ],
+    "ltx": [
+      {
+        "repo": "Lightricks/LTX-2.5",
+        "file": "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors",
+        "revision": "main",
+        "target": "diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
+      },
+      {
+        "repo": "Lightricks/LTX-2.5",
+        "file": "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors",
+        "revision": "main",
+        "target": "text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors"
+      },
+      {
+        "repo": "Lightricks/LTX-2.5",
+        "file": "vae/ltx-2.5-video-vae-bf16.safetensors",
+        "revision": "main",
+        "target": "vae/ltx-2.5-video-vae-bf16.safetensors"
+      },
+      {
+        "repo": "Lightricks/LTX-2.5",
+        "file": "vae/ltx-2.5-video-vae-conv-bf16.safetensors",
+        "revision": "main",
+        "target": "vae/ltx-2.5-video-vae-conv-bf16.safetensors"
+      },
+      {
+        "repo": "Lightricks/LTX-2.5",
+        "file": "vae/ltx-2.5-audio-vae-bf16.safetensors",
+        "revision": "main",
+        "target": "vae/ltx-2.5-audio-vae-bf16.safetensors"
+      },
+      {
+        "repo": "Lightricks/LTX-2.5",
+        "file": "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors",
+        "revision": "main",
+        "target": "latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+      }
+    ]
+  }
+}
