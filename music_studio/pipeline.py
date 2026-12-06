@@ -1,0 +1,71 @@
+"""Orchestrates project, registered workflows, generation and export."""
+import tempfile
+from pathlib import Path
+from .media import vocal_clip
+from .workflows import aligned_video_settings
+from .store import digest
+from .queue import Cancelled
+
+class Pipeline:
+    def __init__(self,project,workflows,queue,work):
+        self.project=project
+        self.workflows=workflows
+        self.queue=queue
+        self.work=Path(work)
+
+    def plan(self,pid,scene,kind,config,tmp):
+        mode="flux" if kind=="image" else {"singing":"a2v","cinematic":"i2v"}[scene["mode"]]
+        version=config[mode]
+        record=self.workflows.load(mode,version)
+        settings=config.get("settings",{}).get(mode,{})
+        values=aligned_video_settings(scene,**settings)
+        assets={}
+        if kind=="image":
+            refs=config.get("references",{})
+            for key in record["bindings"]:
+                if key.startswith("reference_"):
+                    role=scene.get("references",{}).get(key,refs.get(key))
+                    if not role: raise ValueError("Missing reference "+key)
+                    assets[key]=self.project.asset_path(pid,role)
+        else:
+            if scene.get("keyframe_role"):
+                assets["image"]=self.project.asset_path(pid,scene["keyframe_role"])
+            else:
+                image=self.plan(pid,scene,"image",config,tmp)
+                result=self.project.effective(pid,scene["id"],"image",image["inputs"])
+                if not result: raise ValueError("Generate keyframe first: "+scene["id"])
+                assets["image"]=self.project.result_path(pid,result)
+            if mode=="a2v":
+                path=Path(tmp)/(scene["id"]+".wav")
+                if not path.exists(): vocal_clip(self.project.asset_path(pid,"vocals"),scene,path)
+                assets["audio"]=path
+        values={k:v for k,v in values.items() if k in record["bindings"]}
+        for k,v in config.get("extra",{}).get(mode,{}).items():
+            if k in values or k in assets: raise ValueError("Extra binding conflicts: "+k)
+            values[k]=v
+        graph,identity,node=self.workflows.prepare(mode,version,values,assets)
+        identity["model_inventory"]=config["model_inventory"]
+        return {"scene":scene["id"],"inputs":identity,"graph":graph,"node":node}
+
+    def jobs(self,pid,kind,config,tmp,selected=None):
+        scenes=self.project.read(pid)["scenes"]
+        if not scenes: raise ValueError("Initialize timeline first")
+        if selected is not None:
+            if not selected or not set(selected).issubset({s["id"] for s in scenes}): raise ValueError("Unknown scene selection")
+            scenes=[s for s in scenes if s["id"] in selected]
+        if not config.get("model_inventory"): raise ValueError("Record installed model inventory")
+        return [self.plan(pid,s,kind,config,tmp) for s in scenes]
+
+    def generate(self,pid,kind,config,selected=None,force=False):
+        with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+            jobs=self.jobs(pid,kind,config,tmp,selected)
+            def run(job,cancel):
+                if cancel.is_set(): raise Cancelled()
+                return self.workflows.comfy.generate(job["graph"],cancel,job["node"],kind)
+            self.workflows.comfy.unload()
+            return self.queue.run(pid,kind,jobs,run,force)
+
+    def export(self,pid,config,height):
+        with tempfile.TemporaryDirectory(dir=self.work) as tmp:
+            jobs=self.jobs(pid,"video",config,tmp)
+            return self.project.export(pid,{j["scene"]:j["inputs"] for j in jobs},self.work,height)
