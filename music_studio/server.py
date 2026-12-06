@@ -178,6 +178,33 @@ def create_app(root,work,comfy_root,password):
             c=config(pid)
             return launch(pid,"export",lambda:pipeline.export(pid,c,height))
 
+    @app.get("/api/projects/{pid}/results/{sid}/{kind}/{version}")
+    def result_media(pid:str,sid:str,kind:str,version:str):
+        if kind not in ("image","video"): raise ValueError("Invalid media kind")
+        folder=project.project(pid)/"results"/identifier(sid)/kind/identifier(version)
+        record=json.loads((folder/"complete.json").read_text())
+        if record["scene"]!=sid or record["kind"]!=kind or record["version"]!=version:
+            raise ValueError("Invalid result record")
+        name=record["file"]
+        if Path(name).name!=name: raise ValueError("Invalid media filename")
+        path=folder/name
+        if not path.is_file(): raise FileNotFoundError(path)
+        # Integrity is verified when committing or selecting for reuse/export.
+        response=FileResponse(path)
+        return response
+
+    @app.get("/api/projects/{pid}/exports")
+    def list_exports(pid:str):
+        project.read(pid)
+        rows=[]
+        for manifest in (project.project(pid)/"exports").glob("*/complete.json"):
+            try:
+                record=json.loads(manifest.read_text())
+                if (manifest.parent/"music_video.mp4").is_file():
+                    rows.append({"id":manifest.parent.name,"height":record["height"]})
+            except (OSError,ValueError,KeyError): continue
+        return sorted(rows,key=lambda x:x["id"])
+
     @app.get("/api/projects/{pid}/exports/{eid}")
     def download(pid:str,eid:str):
         folder=project.project(pid)/"exports"/identifier(eid)
