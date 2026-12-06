@@ -1,0 +1,91 @@
+"""Frame-based audio timeline and local FFmpeg processing."""
+import json
+import math
+import subprocess
+import tempfile
+from pathlib import Path
+from fractions import Fraction
+from .store import validate_timeline, identifier
+
+FPS = 25
+RESOLUTIONS = {720:(1280,720),1080:(1920,1080),2160:(3840,2160)}
+
+def run(*args, timeout=3600):
+    return subprocess.run(list(map(str,args)), check=True, timeout=timeout)
+
+def probe(path, kind):
+    data=json.loads(subprocess.check_output(["ffprobe","-v","error","-select_streams",kind+":0","-show_streams","-show_format","-of","json",str(path)],timeout=60))
+    if not data["streams"]:
+        raise ValueError(f"No {kind} stream: {path}")
+    s=data["streams"][0]
+    if s.get("duration_ts") not in (None,"N/A") and s.get("time_base"):
+        duration=Fraction(int(s["duration_ts"]))*Fraction(s["time_base"])
+    else:
+        raw=s.get("duration")
+        if raw in (None,"N/A"): raw=data["format"].get("duration")
+        duration=Fraction(raw)
+    if duration<=0: raise ValueError("Invalid media duration")
+    return duration
+
+def master_frames(master):
+    return math.ceil(probe(master,"a")*FPS)
+
+def segment(master, seconds=5):
+    step=round(seconds*FPS)
+    if step<1: raise ValueError("Scene length must be positive")
+    total=master_frames(master)
+    scenes=[{"id":f"s{i:04d}","start_frame":start,"end_frame":min(start+step,total),"mode":"unclassified","prompt":"","seed":42+i} for i,start in enumerate(range(0,total,step))]
+    validate_timeline(scenes,total)
+    return scenes
+
+def vocal_clip(vocals, scene, output):
+    start,end=scene["start_frame"],scene["end_frame"]
+    if not 0<=start<end: raise ValueError("Invalid scene bounds")
+    if probe(vocals,"a")+Fraction(1,FPS)<Fraction(end,FPS):
+        raise ValueError("Vocal stem does not cover scene")
+    run("ffmpeg","-nostdin","-v","error","-n","-i",vocals,"-ss",f"{start/FPS:.8f}","-t",f"{(end-start)/FPS:.8f}","-vn","-af","apad","-ac",1,"-ar",48000,"-c:a","pcm_s16le",output)
+    return Path(output)
+
+def assemble(master, scenes, clips, output, work, height=1080, crf=17, max_shortfall_frames=2):
+    """No implicit missing scenes. Trim excess; freeze at most two missing frames by default.
+    Returns explicit duration adjustments. Audio is never shortened to match video."""
+    total=master_frames(master)
+    validate_timeline(scenes,total)
+    missing=[s["id"] for s in scenes if s["id"] not in clips or not Path(clips[s["id"]]).is_file()]
+    if missing: raise ValueError("Missing video scenes: "+", ".join(missing))
+    w,h=RESOLUTIONS[height]
+    output=Path(output).resolve()
+    if output.exists(): raise FileExistsError(output)
+    adjustments=[]
+    with tempfile.TemporaryDirectory(prefix="assemble-",dir=work) as tmp:
+        tmp=Path(tmp)
+        names=[]
+        for i,s in enumerate(scenes):
+            sid=identifier(s["id"])
+            source=clips[sid]
+            wanted=s["end_frame"]-s["start_frame"]
+            available=math.floor(probe(source,"v")*FPS+Fraction(1,1000))
+            if wanted-available>max_shortfall_frames:
+                raise ValueError(f"{sid}: clip too short ({available}/{wanted} frames)")
+            adjustments.append({"scene":sid,"source_frames_estimate":available,"target_frames":wanted,"trim_or_pad":wanted-available})
+            name=f"{i:06d}.mp4"
+            filt=f"fps={FPS},scale={w}:{h}:force_original_aspect_ratio=decrease:flags=lanczos,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,tpad=stop_mode=clone:stop_duration={max_shortfall_frames/FPS},format=yuv420p"
+            run("ffmpeg","-nostdin","-v","error","-n","-i",source,"-map","0:v:0","-an","-vf",filt,"-frames:v",wanted,"-c:v","libx264","-crf",crf,tmp/name)
+            count=int(subprocess.check_output(["ffprobe","-v","error","-select_streams","v:0","-count_frames","-show_entries","stream=nb_read_frames","-of","csv=p=0",str(tmp/name)],timeout=120))
+            if count!=wanted: raise ValueError(f"{sid}: conformed frame count {count}, expected {wanted}")
+            names.append(name)
+        listing=tmp/"concat.txt"
+        listing.write_text("".join("file '"+n+"'\n" for n in names))
+        stage=tmp/"master.mp4"
+        run("ffmpeg","-nostdin","-v","error","-n","-f","concat","-safe","1","-i",listing,"-i",master,"-map","0:v:0","-map","1:a:0","-c:v","copy","-c:a","aac","-b:a","320k","-movflags","+faststart",stage)
+        if abs(probe(stage,"a")-probe(master,"a"))>Fraction(1,20):
+            raise ValueError("Export audio duration mismatch")
+        if abs(probe(stage,"v")-Fraction(total,FPS))>Fraction(1,1000):
+            raise ValueError("Export video duration mismatch")
+        import shutil, os, uuid
+        partial=output.with_name(output.name+"."+uuid.uuid4().hex+".partial")
+        shutil.copyfile(stage,partial)
+        from .store import digest
+        if digest(stage)!=digest(partial): raise IOError("Export checksum mismatch")
+        os.replace(partial,output)
+    return adjustments
