@@ -23,12 +23,12 @@ class GenerationQueue:
     def cancel(self):
         self.cancel_event.set()
 
-    def run(self,pid,kind,jobs,generate,force=False):
+    def run(self,pid,kind,jobs,generate,force=False,reset_cancel=True):
         """generate(job, cancellation_event) returns a local media path.
         Caller supplies full immutable input fingerprints, including asset and workflow hashes."""
         if not self.lock.acquire(blocking=False): raise RuntimeError("Generation already active")
         try:
-            self.cancel_event.clear()
+            if reset_cancel: self.cancel_event.clear()
             state={"kind":kind,"items":[{"scene":identifier(j["scene"]),"inputs":j["inputs"],"status":"pending"} for j in jobs]}
             if len({x["scene"] for x in state["items"]})!=len(jobs): raise ValueError("Duplicate queue scenes")
             path=self.path(pid,kind)
@@ -54,6 +54,10 @@ class GenerationQueue:
                 finally:
                     item["finished"]=time.time()
                     atomic_json(path,state)
+            if self.cancel_event.is_set():
+                for item in state["items"]:
+                    if item["status"]=="pending": item["status"]="cancelled"
+                atomic_json(path,state)
             return state
         finally:
             self.lock.release()
