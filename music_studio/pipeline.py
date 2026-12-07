@@ -5,6 +5,7 @@ from .media import vocal_clip
 from .workflows import aligned_video_settings
 from .store import digest
 from .queue import Cancelled
+from .artists import Artists
 
 class Pipeline:
     def __init__(self,project,workflows,queue,work):
@@ -35,7 +36,13 @@ class Pipeline:
                 if key.startswith("reference_"):
                     role=scene.get("references",{}).get(key,refs.get(key))
                     if not role: raise ValueError("Missing reference "+key)
-                    assets[key]=self.project.asset_path(pid,role)
+                    project_data=self.project.read(pid)
+                    artist=project_data.get("artist",{})
+                    if role in project_data["assets"]:
+                        assets[key]=self.project.asset_path(pid,role)
+                    elif role in artist.get("references",{}):
+                        assets[key]=Artists(self.project.root).reference(artist["id"],artist["references"][role])
+                    else: raise ValueError("Missing project or artist reference: "+role)
         else:
             if scene.get("keyframe_role"):
                 assets["image"]=self.project.asset_path(pid,scene["keyframe_role"])
