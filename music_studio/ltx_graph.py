@@ -49,3 +49,23 @@ def a2v_graph(models):
 def register_a2v(registry,models,revision):
     graph,bindings,node=a2v_graph(models)
     return registry.register("a2v",graph,bindings,node,{"source":"https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/example_workflows/2.5/LTX-2.5_A2V_Two_Stage_Distilled.json","revision":revision,"adaptation":"explicit local API graph; no text enhancer; mandatory image; frozen audio both stages; stage-one dimensions"})
+
+def i2v_graph(models):
+    """Same official distilled schedules, with generated audio latents instead of frozen input."""
+    graph,bindings,node=a2v_graph(models)
+    for key in ("7","14","15","16","32"):
+        del graph[key]
+    graph["14"]={"class_type":"LTXVEmptyLatentAudio","inputs":{"audio_vae":["4",0],"frames_number":129,"frame_rate":25,"batch_size":1}}
+    graph["17"]["inputs"]["audio_latent"]=["14",0]
+    graph["33"]["inputs"]["audio_latent"]=["25",1]
+    # The final music video uses the master song, so skip decoding synthesized audio.
+    del graph["51"]["inputs"]["audio"]
+    graph["52"]["inputs"]["filename_prefix"]="video/ALINA_i2v"
+    del bindings["audio"]
+    bindings["frames"].append(["14","frames_number"])
+    bindings["fps"].append(["14","frame_rate"])
+    return graph,bindings,node
+
+def register_i2v(registry,models,revision):
+    graph,bindings,node=i2v_graph(models)
+    return registry.register("i2v",graph,bindings,node,{"source":"https://github.com/Lightricks/ComfyUI-LTXVideo/blob/master/example_workflows/2.5/LTX-2.5_T2V_I2V_Two_Stage_Distilled.json","revision":revision,"adaptation":"mandatory image; generated audio latent; silent video output; stage-one dimensions"})
