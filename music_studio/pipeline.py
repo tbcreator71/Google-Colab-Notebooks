@@ -14,7 +14,9 @@ class Pipeline:
         self.work=Path(work)
 
     def plan(self,pid,scene,kind,config,tmp):
+        if kind=="video" and scene["mode"] not in ("singing","cinematic"): raise ValueError("Classify scene "+scene["id"]+" first")
         mode="flux" if kind=="image" else {"singing":"a2v","cinematic":"i2v"}[scene["mode"]]
+        if mode not in config: raise ValueError("Missing registered workflow: "+mode)
         version=config[mode]
         record=self.workflows.load(mode,version)
         settings=config.get("settings",{}).get(mode,{})
@@ -71,8 +73,8 @@ class Pipeline:
             def run(job,cancel):
                 if cancel.is_set(): raise Cancelled()
                 return self.workflows.comfy.generate(job["graph"],cancel,job["node"],kind)
-            self.workflows.comfy.unload()
-            return self.queue.run(pid,kind,jobs,run,force)
+            if not self.queue.cancel_event.is_set(): self.workflows.comfy.unload()
+            return self.queue.run(pid,kind,jobs,run,force,reset_cancel=False)
 
     def export(self,pid,config,height):
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
