@@ -247,6 +247,43 @@ def create_app(root,work,comfy_root,password):
             c=config(pid)
             return launch(pid,"export",lambda:pipeline.export(pid,c,height))
 
+    @app.get("/api/projects/{pid}/history")
+    def result_history(pid:str):
+        data=project.read(pid)
+        rows=[]
+        for scene in data["scenes"]:
+            sid=identifier(scene["id"])
+            for kind in ("image","video"):
+                folder=project.project(pid)/"results"/sid/kind
+                versions=[]
+                for manifest in folder.glob("*/complete.json"):
+                    try:
+                        record=json.loads(manifest.read_text())
+                        if record["scene"]!=sid or record["kind"]!=kind or record["version"]!=manifest.parent.name: continue
+                        if Path(record["file"]).name!=record["file"]: continue
+                        if not (manifest.parent/record["file"]).is_file(): continue
+                        versions.append({"version":record["version"],"created_ns":record["created_ns"]})
+                    except (OSError,ValueError,KeyError,TypeError): continue
+                versions.sort(key=lambda v:(v["created_ns"],v["version"]),reverse=True)
+                rows.append({"scene":sid,"kind":kind,"versions":versions,"override":data["selections"].get(sid+":"+kind)})
+        return rows
+
+    @app.post("/api/projects/{pid}/selection/{sid}/{kind}")
+    def select_result(pid:str,sid:str,kind:str,data:dict):
+        if kind not in ("image","video"): raise ValueError("Invalid media kind")
+        with lock:
+            ensure_idle()
+            scene=next((s for s in project.read(pid)["scenes"] if s["id"]==sid),None)
+            if scene is None: raise HTTPException(404,"Scene not found")
+            version=data.get("version")
+            if version is None:
+                project.select(pid,sid,kind,{},None)
+            else:
+                with tempfile.TemporaryDirectory(dir=work) as tmp:
+                    job=pipeline.plan(pid,scene,kind,config(pid),tmp)
+                    project.select(pid,sid,kind,job["inputs"],identifier(version))
+            return {"override":version}
+
     @app.get("/api/projects/{pid}/results/{sid}/{kind}/{version}")
     def result_media(pid:str,sid:str,kind:str,version:str):
         if kind not in ("image","video"): raise ValueError("Invalid media kind")
