@@ -38,12 +38,17 @@ def segment(master, seconds=5):
     validate_timeline(scenes,total)
     return scenes
 
-def vocal_clip(vocals, scene, output):
+def vocal_clip(vocals, scene, output, output_frames=None):
     start,end=scene["start_frame"],scene["end_frame"]
     if not 0<=start<end: raise ValueError("Invalid scene bounds")
     if probe(vocals,"a")+Fraction(1,FPS)<Fraction(end,FPS):
         raise ValueError("Vocal stem does not cover scene")
-    run("ffmpeg","-nostdin","-v","error","-n","-i",vocals,"-ss",f"{start/FPS:.8f}","-t",f"{(end-start)/FPS:.8f}","-vn","-af","apad","-ac",1,"-ar",48000,"-c:a","pcm_s16le",output)
+    wanted=end-start
+    frames=wanted if output_frames is None else output_frames
+    if type(frames) is not int or frames<wanted or frames>wanted+8: raise ValueError("Invalid aligned audio length")
+    # Trim at the actual scene boundary before padding; never borrow the next scene’s vocals.
+    filt=f"atrim=start={start/FPS:.8f}:end={end/FPS:.8f},asetpts=PTS-STARTPTS,apad"
+    run("ffmpeg","-nostdin","-v","error","-n","-i",vocals,"-t",f"{frames/FPS:.8f}","-vn","-af",filt,"-ac",1,"-ar",48000,"-c:a","pcm_s16le",output)
     return Path(output)
 
 def assemble(master, scenes, clips, output, work, height=1080, crf=17, max_shortfall_frames=2):
