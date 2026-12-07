@@ -35,7 +35,11 @@ def create_app(root,work,comfy_root,password):
     comfy.log=lambda message: logs.append(str(message))
 
     def config(pid):
-        return json.loads((project.project(pid)/'generation.json').read_text())
+        local=project.project(pid)/'generation.json'
+        defaults=Path(root)/'_generation_defaults.json'
+        if local.exists(): return json.loads(local.read_text())
+        if defaults.exists(): return json.loads(defaults.read_text())
+        return {}
 
     def launch(pid,kind,fn):
         if not operation.acquire(blocking=False): raise HTTPException(409,'Operation already active')
@@ -150,7 +154,7 @@ def create_app(root,work,comfy_root,password):
     @app.get("/api/projects/{pid}/config")
     def get_config(pid:str):
         p=project.project(pid)/"generation.json"
-        return config(pid) if p.exists() else {}
+        return config(pid)
 
     @app.post("/api/projects/{pid}/config")
     def save_config(pid:str,data:dict):
