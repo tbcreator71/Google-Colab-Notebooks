@@ -43,6 +43,7 @@ def create_app(root,work,comfy_root,password):
 
     def launch(pid,kind,fn):
         if not operation.acquire(blocking=False): raise HTTPException(409,'Operation already active')
+        queue.cancel_event.clear()
         state.clear(); state.update(status='running',project=pid,kind=kind)
         def worker():
             try:
