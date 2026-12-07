@@ -4,7 +4,7 @@
 *{box-sizing:border-box}body{margin:0;background:#11141b;color:#e9e9ef;font:15px system-ui}main{max-width:1250px;margin:auto;padding:24px}section,details{background:#1b202b;border:1px solid #343b49;border-radius:10px;padding:18px;margin:16px 0}h1,h2{margin:0 0 14px}h2{font-size:19px}input,select,textarea,button{font:inherit;background:#262d3b;color:inherit;border:1px solid #465063;border-radius:5px;padding:9px;margin:3px}button{cursor:pointer;background:#384d70}button:disabled{opacity:.5;cursor:default}textarea{width:98%;min-height:80px}audio,video{width:100%;max-height:480px}img{max-width:160px;max-height:100px}#scenes{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.card{border:1px solid #465063;padding:12px;border-radius:8px}.card input[type=number]{width:100px}pre{white-space:pre-wrap;max-height:260px;overflow:auto}#message{min-height:24px;color:#ffcb86}a{color:#a5c9ff}label{display:inline-block}small{color:#aab4c7}
 </style><main><h1>ALINA / Music Video Studio</h1><p><small>Development interface · registered API workflows required</small></p><div id="message" role="status"></div>
 <section><h2>Project</h2><select id="projects"></select><button id="open">Open</button><input id="name" placeholder="New project name"><button id="create">Create</button></section>
-<section><h2>Song and references</h2><input id="role" value="master" placeholder="Asset role"><input id="file" type="file"><button id="upload">Upload</button><small>Roles: master, vocals, reference_1, reference_2, or a scene keyframe role.</small><div id="assets"></div><audio id="audio" controls preload="metadata"></audio><button id="separate">Extract vocals</button><label><input id="replaceVocals" type="checkbox">Replace existing vocals</label><p><small>Master waveform · click to seek · vertical lines mark scene boundaries</small></p><canvas id="wave" width="1200" height="130" style="width:100%;height:130px;background:#11141b"></canvas><p><small>Vocal waveform</small></p><canvas id="vocalWave" width="1200" height="80" style="width:100%;height:80px;background:#11141b"></canvas></section>
+<section><h2>Artist identity library</h2><select id="artists"></select><input id="artistName" placeholder="Artist name" value="ALINA HADDAD"><button id="createArtist">Create artist</button><div id="artistRefs"></div><input id="artistRole" value="reference_1" placeholder="Reference role"><input id="artistFile" type="file" accept="image/png,image/jpeg,image/webp"><button id="uploadArtist">Upload reference</button><button id="attachArtist">Assign / refresh project identity</button><p id="attachedArtist"></p><small>Projects retain the reference snapshot until explicitly refreshed. Project reference uploads override matching artist roles.</small></section><section><h2>Song and references</h2><input id="role" value="master" placeholder="Asset role"><input id="file" type="file"><button id="upload">Upload</button><small>Roles: master, vocals, reference_1, reference_2, or a scene keyframe role.</small><div id="assets"></div><audio id="audio" controls preload="metadata"></audio><button id="separate">Extract vocals</button><label><input id="replaceVocals" type="checkbox">Replace existing vocals</label><p><small>Master waveform · click to seek · vertical lines mark scene boundaries</small></p><canvas id="wave" width="1200" height="130" style="width:100%;height:130px;background:#11141b"></canvas><p><small>Vocal waveform</small></p><canvas id="vocalWave" width="1200" height="80" style="width:100%;height:80px;background:#11141b"></canvas></section>
 <section><h2>Storyboard</h2><label>Scene seconds <input id="seconds" type="number" min=".5" max="60" step=".5" value="5"></label><button id="segment">Create timeline</button><button id="save">Save edits</button><div id="scenes"></div></section>
 <details><summary>Advanced workflow configuration</summary><p>Register a reviewed API graph and its bindings using the JSON record described in workflow_setup.md.</p><textarea id="workflow" placeholder='{"mode":"a2v","graph":{},"bindings":{},"output_node":"...","provenance":{}}'></textarea><button id="register">Register workflow</button><p>Project generation configuration (workflow versions, reference roles, settings and model inventory).</p><textarea id="config">{}</textarea><button id="saveConfig">Save configuration</button></details>
 <section><h2>Generation</h2><button id="images">Generate keyframes</button><button id="videos">Generate videos</button><label><input id="force" type="checkbox">Regenerate selected scenes</label><button id="cancel">Cancel generation</button><p id="status"></p><pre id="queue"></pre></section>
@@ -20,6 +20,27 @@ function base(){if(!pid)throw Error("Open a project first");return "/api/project
 function action(id,fn){$(id).onclick=async()=>{try{msg("");await fn()}catch(e){msg(e.message)}}}
 function option(value,text){let o=document.createElement("option");o.value=value;o.textContent=text;return o}
 async function projects(){let rows=await api("/api/projects");$("projects").replaceChildren(...rows.map(r=>option(r.id,r.name)));if(pid)$("projects").value=pid}
+let artistRows=[];
+async function loadArtists(preferred){
+ artistRows=await api("/api/artists");
+ const selected=preferred||$("artists").value;
+ $("artists").replaceChildren(...artistRows.map(a=>option(a.id,a.name)));
+ if(artistRows.some(a=>a.id===selected))$("artists").value=selected;
+ renderArtist();
+}
+function renderArtist(){
+ const a=artistRows.find(a=>a.id===$("artists").value);
+ $("artistRefs").replaceChildren();
+ if(!a)return;
+ for(const [role,ref] of Object.entries(a.references)){
+ const box=document.createElement("label"),im=document.createElement("img");
+ im.src="/api/artists/"+encodeURIComponent(a.id)+"/references/"+encodeURIComponent(role)+"?v="+ref.sha256;
+ im.alt=role;box.append(im,document.createElement("br"),document.createTextNode(role));$("artistRefs").append(box);
+ }}
+$("artists").onchange=renderArtist;
+action("createArtist",async()=>{const a=await api("/api/artists",{name:$("artistName").value});await loadArtists(a.id)});
+action("uploadArtist",async()=>{const id=$("artists").value,f=$("artistFile").files[0];if(!id||!f)throw Error("Choose an artist and reference image");const b=new FormData();b.append("file",f);await api("/api/artists/"+encodeURIComponent(id)+"/references/"+encodeURIComponent($("artistRole").value),b);await loadArtists(id)});
+action("attachArtist",async()=>{const projectId=pid,id=$("artists").value;if(!projectId||!id)throw Error("Open a project and choose an artist");if(data.scenes.length)await api(base()+"/timeline",{scenes:data.scenes});await api(base()+"/artist",{artist:id});await load(projectId);msg("Artist identity snapshot assigned")});
 async function load(id){if(!id)throw Error("Choose a project");pid=id;localStorage.setItem("alina-project",pid);data=await api(base());$("config").value=JSON.stringify(await api(base()+"/config"),null,2);render();await exportsList();await loadWaves()}
 async function loadWaves(){
  const current=pid;
@@ -45,13 +66,14 @@ function drawWaves(){
 $("wave").onclick=e=>{let d=waveData.master;if(d){let r=$("wave").getBoundingClientRect();$("audio").currentTime=(e.clientX-r.left)/r.width*d.duration}};
 $("audio").addEventListener("timeupdate",drawWaves);
 function render(){
+$("attachedArtist").textContent=data.artist?"Project identity: "+data.artist.name+" · "+Object.keys(data.artist.references).join(", "):"No artist identity assigned to this project.";
 $("assets").replaceChildren();
 for(const [role,a] of Object.entries(data.assets)){let el=document.createElement("p");el.textContent=role+" ";if(/\.(png|jpe?g|webp)$/i.test(a.file)){let im=document.createElement("img");im.src=base()+"/assets/"+encodeURIComponent(role)+"?v="+a.sha256;el.append(im)}$("assets").append(el)}
 if(data.assets.master){let url=base()+"/assets/master?v="+data.assets.master.sha256;if($("audio").getAttribute("src")!==url)$("audio").src=url}else $("audio").removeAttribute("src");
 $("scenes").replaceChildren();
 for(const s of data.scenes){let c=document.createElement("div");c.className="card";let title=document.createElement("label"),check=document.createElement("input");check.type="checkbox";check.checked=true;check.className="pick";title.append(check,document.createTextNode(s.id));c.append(title);
 function field(key,type="text"){let label=document.createElement("label");label.textContent=key+" ";let x=document.createElement(type==="textarea"?"textarea":"input");if(type!=="textarea")x.type=type;x.value=s[key]??"";x.oninput=()=>{s[key]=type==="number"?Number(x.value):x.value;drawWaves()};label.append(x);c.append(label)}
-field("start_frame","number");field("end_frame","number");let mode=document.createElement("select");for(let m of ["unclassified","singing","cinematic"])mode.append(option(m,m));mode.value=s.mode;mode.onchange=()=>s.mode=mode.value;c.append(mode);field("prompt","textarea");field("seed","number");field("keyframe_role");let seek=document.createElement("button");seek.textContent="Seek song";seek.onclick=()=>{$("audio").currentTime=s.start_frame/25};c.append(seek);
+field("start_frame","number");field("end_frame","number");let mode=document.createElement("select");for(let m of ["unclassified","singing","cinematic"])mode.append(option(m,m));mode.value=s.mode;mode.onchange=()=>s.mode=mode.value;c.append(mode);field("prompt","textarea");field("seed","number");field("keyframe_role");for(const ref of ["reference_1","reference_2","reference_3","reference_4"]){let label=document.createElement("label"),input=document.createElement("input");label.textContent=ref+" override ";input.placeholder="Inherit project default";input.value=s.references?.[ref]||"";input.oninput=()=>{s.references=s.references||{};if(input.value.trim())s.references[ref]=input.value.trim();else delete s.references[ref]};label.append(input);c.append(label)}let seek=document.createElement("button");seek.textContent="Seek song";seek.onclick=()=>{$("audio").currentTime=s.start_frame/25};c.append(seek);
 let media=document.createElement("div");media.id="media-"+s.id;c.append(media);$("scenes").append(c)}
 }
 async function exportsList(){let rows=await api(base()+"/exports");$("exports").replaceChildren(...rows.map(r=>option(r.id,r.height+"p · "+r.id.slice(0,10))))}
@@ -72,5 +94,5 @@ async function poll(){try{let s=await api("/api/operation");$("status").textCont
 for(let i=0;i<q.length;i++)for(let item of q[i].items){if(item.status!=="complete")continue;let box=$("media-"+item.scene);if(!box)continue;let key=i?"video":"image",url=base()+"/results/"+item.scene+"/"+key+"/"+item.version;let node=box.querySelector(key==="image"?"img":"video");if(!node){node=document.createElement(key==="image"?"img":"video");if(i){node.controls=true;node.preload="none"}box.append(node)}if(node.getAttribute("src")!==url)node.src=url}
 if(s.project===pid&&s.kind==="vocals"&&s.status==="complete"){let latest=await api(base());let key=latest.assets.vocals?.sha256;if(key&&key!==data.assets.vocals?.sha256){data.assets=latest.assets;await loadWaves();msg("Vocals ready")}}
 if(s.project===pid&&s.export&&s.export!==lastExport){lastExport=s.export;await exportsList();$("exports").value=s.export;showExport(s.export)}}}catch(e){msg(e.message)}finally{setTimeout(poll,2500)}}
-(async()=>{try{await projects();let saved=localStorage.getItem("alina-project");if(saved&&Array.from($("projects").options).some(o=>o.value===saved)){$("projects").value=saved;await load(saved)}}catch(e){msg(e.message)}poll()})();
+(async()=>{try{await Promise.all([projects(),loadArtists()]);let saved=localStorage.getItem("alina-project");if(saved&&Array.from($("projects").options).some(o=>o.value===saved)){$("projects").value=saved;await load(saved)}}catch(e){msg(e.message)}poll()})();
 </script></html>
