@@ -49,18 +49,18 @@ def install_models(entries,comfy,token=None,reserve_gib=12):
         expected=etag if len(etag)==64 and all(c in "0123456789abcdef" for c in etag) else None
         valid=dest.is_file() and dest.stat().st_size==metadata.size and expected is not None and checksum(dest)==expected
         inventory.append((entry,sha,metadata.size,dest,expected,valid))
-    # HF cache may retain a second copy, so reserve twice the missing weight size.
-    required=sum(size*2 for _,_,size,_,_,valid in inventory if not valid)+reserve_gib*2**30
+    # Download directly into the model directory, avoiding a second full HF cache copy.
+    required=sum(size for _,_,size,_,_,valid in inventory if not valid)+reserve_gib*2**30
     if shutil.disk_usage(comfy).free<required: raise RuntimeError(f"Insufficient local disk: conservative requirement {required/2**30:.1f} GiB")
     records=[]
     for e,sha,size,dest,expected,valid in inventory:
         print(("Reusing " if valid else "Downloading ")+e["repo"]+"/"+e["file"],flush=True)
         if not valid:
-            src=Path(hf_hub_download(e["repo"],e["file"],revision=sha,token=token))
+            staging=comfy/".model-downloads"/sha
+            staging.mkdir(parents=True,exist_ok=True)
+            src=Path(hf_hub_download(e["repo"],e["file"],revision=sha,token=token,local_dir=staging))
+            if src.stat().st_size!=size or (expected and checksum(src)!=expected): raise IOError("Model verification failed")
             dest.parent.mkdir(parents=True,exist_ok=True)
-            partial=dest.with_name(dest.name+".partial")
-            shutil.copyfile(src,partial)
-            if partial.stat().st_size!=size or (expected and checksum(partial)!=expected): raise IOError("Model verification failed")
-            os.replace(partial,dest)
-        records.append(dict(e,resolved_revision=sha,size=size,sha256=expected))
+            os.replace(src,dest)
+        records.append(dict(e,resolved_revision=sha,size=size,sha256=expected or checksum(dest)))
     return records
