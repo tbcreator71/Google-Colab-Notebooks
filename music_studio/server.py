@@ -15,6 +15,8 @@ from .comfy import Comfy
 from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
+from .audio_tools import waveform, separate
+from .queue import Cancelled
 import json
 from collections import deque
 
@@ -52,6 +54,8 @@ def create_app(root,work,comfy_root,password):
                     statuses=[i['status'] for i in result['items']]
                     state.update(status='complete' if all(x=='complete' for x in statuses) else 'incomplete')
                 else: state.update(status='complete',export=result.parent.name)
+            except Cancelled:
+                state.update(status='cancelled')
             except Exception as exc:
                 logs.append(str(exc)); state.update(status='failed',error=str(exc))
             finally: operation.release()
@@ -127,6 +131,24 @@ def create_app(root,work,comfy_root,password):
     @app.get("/api/projects/{pid}/assets/{role}")
     def asset(pid:str,role:str):
         return FileResponse(project.asset_path(pid,identifier(role)))
+
+    @app.get("/api/projects/{pid}/waveform/{role}")
+    def audio_waveform(pid:str,role:str):
+        if role not in ("master","vocals"): raise ValueError("Invalid audio role")
+        data=project.read(pid)
+        if role not in data["assets"]: raise HTTPException(404,"Audio not uploaded")
+        entry=data["assets"][role]
+        cache=project.project(pid)/("waveform-"+role+"-"+entry["sha256"]+".json")
+        if cache.exists(): return json.loads(cache.read_text())
+        result=waveform(project.asset_path(pid,role))
+        atomic_json(cache,result)
+        return result
+
+    @app.post("/api/projects/{pid}/separate")
+    def separate_vocals(pid:str,data:dict):
+        with lock:
+            project.asset_path(pid,"master")
+            return launch(pid,"vocals",lambda:separate(project,pid,work,queue.cancel_event,comfy.log,data.get("force") is True))
 
     @app.post("/api/projects/{pid}/timeline")
     def timeline(pid:str,data:dict):
