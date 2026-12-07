@@ -16,6 +16,7 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
 from .audio_tools import waveform, separate
+from .artists import Artists
 from .queue import Cancelled
 import json
 from collections import deque
@@ -23,6 +24,7 @@ from collections import deque
 def create_app(root,work,comfy_root,password):
     if len(password)<16: raise ValueError("Require a password of at least 16 characters")
     project=Project(root)
+    artists=Artists(root)
     work=Path(work); work.mkdir(parents=True,exist_ok=True)
     queue=GenerationQueue(project)
     comfy=Comfy(comfy_root)
@@ -94,6 +96,46 @@ def create_app(root,work,comfy_root,password):
     @app.get("/")
     def home():
         return HTMLResponse(Path(__file__).with_name("studio.html").read_text())
+
+    @app.get("/api/artists")
+    def list_artists():
+        return artists.list()
+
+    @app.post("/api/artists")
+    def create_artist(data:dict):
+        with lock:
+            ensure_idle()
+            return artists.create(data.get("name",""))
+
+    @app.post("/api/artists/{artist}/references/{role}")
+    async def artist_upload(artist:str,role:str,file:UploadFile=File(...)):
+        identifier(role)
+        suffix=Path(file.filename or "").suffix.lower()
+        with tempfile.TemporaryDirectory(dir=work) as tmp:
+            path=Path(tmp)/("reference"+suffix)
+            count=0
+            with path.open("wb") as stream:
+                while chunk:=await file.read(1024*1024):
+                    count+=len(chunk)
+                    if count>32*1024**2: raise HTTPException(413,"Reference exceeds 32 MiB")
+                    stream.write(chunk)
+            def persist():
+                with lock:
+                    ensure_idle()
+                    return artists.upload(artist,role,path)
+            return await run_in_threadpool(persist)
+
+    @app.get("/api/artists/{artist}/references/{role}")
+    def artist_reference(artist:str,role:str):
+        entry=artists.read(artist)["references"].get(identifier(role))
+        if not entry: raise HTTPException(404,"Reference not found")
+        return FileResponse(artists.reference(artist,entry))
+
+    @app.post("/api/projects/{pid}/artist")
+    def attach_artist(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            return artists.attach(project,pid,data["artist"])
 
     @app.get("/api/projects")
     def projects():
