@@ -18,7 +18,14 @@ class Pipeline:
         version=config[mode]
         record=self.workflows.load(mode,version)
         settings=config.get("settings",{}).get(mode,{})
+        settings=dict(settings)
+        two_stage=record["provenance"].get("adaptation","").endswith("stage-one dimensions")
+        if two_stage:
+            settings["spatial_multiple"]=64
         values=aligned_video_settings(scene,**settings)
+        if two_stage:
+            values["width"]//=2
+            values["height"]//=2
         assets={}
         if kind=="image":
             refs=config.get("references",{})
@@ -37,14 +44,16 @@ class Pipeline:
                 assets["image"]=self.project.result_path(pid,result)
             if mode=="a2v":
                 path=Path(tmp)/(scene["id"]+".wav")
-                if not path.exists(): vocal_clip(self.project.asset_path(pid,"vocals"),scene,path)
+                if not path.exists(): vocal_clip(self.project.asset_path(pid,"vocals"),scene,path,output_frames=values["frames"])
                 assets["audio"]=path
         values={k:v for k,v in values.items() if k in record["bindings"]}
         for k,v in config.get("extra",{}).get(mode,{}).items():
             if k in values or k in assets: raise ValueError("Extra binding conflicts: "+k)
             values[k]=v
         graph,identity,node=self.workflows.prepare(mode,version,values,assets)
-        identity["model_inventory"]=config["model_inventory"]
+        inventory=config["model_inventory"]
+        identity["model_inventory"]=inventory.get("flux" if mode=="flux" else "ltx",inventory) if isinstance(inventory,dict) else inventory
+        identity["timeline_interval"]=[scene["start_frame"],scene["end_frame"]] if kind=="video" else None
         return {"scene":scene["id"],"inputs":identity,"graph":graph,"node":node}
 
     def jobs(self,pid,kind,config,tmp,selected=None):
