@@ -13,7 +13,7 @@
 </main><script>
 "use strict";
 const $=id=>document.getElementById(id);
-let pid=null, data=null, busy=false, lastQueue="", lastExport="", waveData={}, waveKeys={}, lastVocalOp="";
+let pid=null, data=null, busy=false, lastQueue="", lastExport="", waveData={}, waveKeys={}, lastVocalOp="",historySignature="",historyProject="";
 const msg=t=>$("message").textContent=t;
 async function api(path,body,method){let opt={method:method||(body===undefined?"GET":"POST")};if(body instanceof FormData)opt.body=body;else if(body!==undefined){opt.headers={"Content-Type":"application/json"};opt.body=JSON.stringify(body)}let r=await fetch(path,opt);if(!r.ok)throw Error((await r.text()).slice(0,800));return r.json()}
 function base(){if(!pid)throw Error("Open a project first");return "/api/projects/"+encodeURIComponent(pid)}
@@ -41,7 +41,7 @@ $("artists").onchange=renderArtist;
 action("createArtist",async()=>{const a=await api("/api/artists",{name:$("artistName").value});await loadArtists(a.id)});
 action("uploadArtist",async()=>{const id=$("artists").value,f=$("artistFile").files[0];if(!id||!f)throw Error("Choose an artist and reference image");const b=new FormData();b.append("file",f);await api("/api/artists/"+encodeURIComponent(id)+"/references/"+encodeURIComponent($("artistRole").value),b);await loadArtists(id)});
 action("attachArtist",async()=>{const projectId=pid,id=$("artists").value;if(!projectId||!id)throw Error("Open a project and choose an artist");if(data.scenes.length)await api(base()+"/timeline",{scenes:data.scenes});await api(base()+"/artist",{artist:id});await load(projectId);msg("Artist identity snapshot assigned")});
-async function load(id){if(!id)throw Error("Choose a project");pid=id;localStorage.setItem("alina-project",pid);data=await api(base());$("config").value=JSON.stringify(await api(base()+"/config"),null,2);render();await exportsList();await loadWaves()}
+async function load(id){if(!id)throw Error("Choose a project");pid=id;localStorage.setItem("alina-project",pid);data=await api(base());$("config").value=JSON.stringify(await api(base()+"/config"),null,2);render();historySignature="";await exportsList();await loadWaves();await refreshHistory()}
 async function loadWaves(){
  const current=pid;
  for(const role of ["master","vocals"]){
@@ -76,6 +76,36 @@ function field(key,type="text"){let label=document.createElement("label");label.
 field("start_frame","number");field("end_frame","number");let mode=document.createElement("select");for(let m of ["unclassified","singing","cinematic"])mode.append(option(m,m));mode.value=s.mode;mode.onchange=()=>s.mode=mode.value;c.append(mode);field("prompt","textarea");field("seed","number");field("keyframe_role");for(const ref of ["reference_1","reference_2","reference_3","reference_4"]){let label=document.createElement("label"),input=document.createElement("input");label.textContent=ref+" override ";input.placeholder="Inherit project default";input.value=s.references?.[ref]||"";input.oninput=()=>{s.references=s.references||{};if(input.value.trim())s.references[ref]=input.value.trim();else delete s.references[ref]};label.append(input);c.append(label)}let seek=document.createElement("button");seek.textContent="Seek song";seek.onclick=()=>{$("audio").currentTime=s.start_frame/25};c.append(seek);
 let media=document.createElement("div");media.id="media-"+s.id;c.append(media);$("scenes").append(c)}
 }
+async function refreshHistory(){
+ const current=pid;if(!current)return;
+ const rows=await api(base()+"/history");if(pid!==current)return;
+ const signature=JSON.stringify(rows);
+ if(historyProject===current&&historySignature===signature)return;
+ historyProject=current;historySignature=signature;
+ for(const row of rows){
+ const box=$("media-"+row.scene);if(!box)continue;
+ let group=box.querySelector('[data-history="'+row.kind+'"]');
+ if(!group){group=document.createElement("div");group.dataset.history=row.kind;box.append(group)}
+ group.replaceChildren();
+ if(!row.versions.length)continue;
+ const select=document.createElement("select"),preview=document.createElement(row.kind==="image"?"img":"video");
+ if(row.kind==="video"){preview.controls=true;preview.preload="none"}
+ for(const v of row.versions)select.append(option(v.version,v.version.slice(0,10)+(v.version===row.override?" · pinned":"")));
+ if(row.override&&row.versions.some(v=>v.version===row.override))select.value=row.override;
+ function show(){const url="/api/projects/"+current+"/results/"+row.scene+"/"+row.kind+"/"+select.value;if(preview.getAttribute("src")!==url)preview.src=url}
+ select.onchange=show;show();
+ const pin=document.createElement("button"),auto=document.createElement("button");
+ pin.textContent="Use version";auto.textContent="Automatic";
+ async function choose(version){try{
+ if(pid!==current)return;
+ await api(base()+"/timeline",{scenes:data.scenes});
+ await api(base()+"/selection/"+row.scene+"/"+row.kind,{version});
+ historySignature="";await refreshHistory();msg(version?"Validated version selected":"Automatic selection restored");
+ }catch(e){msg(e.message)}}
+ pin.onclick=()=>choose(select.value);auto.onclick=()=>choose(null);
+ group.append(document.createTextNode(row.kind+" history "),select,pin,auto,preview);
+ }
+}
 async function exportsList(){let rows=await api(base()+"/exports");$("exports").replaceChildren(...rows.map(r=>option(r.id,r.height+"p · "+r.id.slice(0,10))))}
 function showExport(id){if(!id)return;let url=base()+"/exports/"+id;if($("preview").getAttribute("src")!==url)$("preview").src=url;$("download").href=url;$("download").download="ALINA-"+id+".mp4";$("download").hidden=false}
 action("open",()=>load($("projects").value));
@@ -91,7 +121,7 @@ action("images",()=>generate("image"));action("videos",()=>generate("video"));ac
 action("export",async()=>{await api(base()+"/timeline",{scenes:data.scenes});await api(base()+"/export",{height:Number($("height").value)})});
 action("view",()=>showExport($("exports").value));action("copy",()=>navigator.clipboard.writeText($("logs").textContent));
 async function poll(){try{let s=await api("/api/operation");$("status").textContent=s.status+" "+(s.kind||"")+" "+(s.error||"");$("logs").textContent=s.logs.join("\n");if(pid){let q=await Promise.all(["image","video"].map(k=>api(base()+"/queue/"+k)));let text=q.map((v,i)=>["Images","Videos"][i]+": "+v.items.map(x=>x.scene+" "+x.status+(x.error?" ("+x.error+")":"")).join(" | ")).join("\n");if(text!==lastQueue){$("queue").textContent=text;lastQueue=text}
-for(let i=0;i<q.length;i++)for(let item of q[i].items){if(item.status!=="complete")continue;let box=$("media-"+item.scene);if(!box)continue;let key=i?"video":"image",url=base()+"/results/"+item.scene+"/"+key+"/"+item.version;let node=box.querySelector(key==="image"?"img":"video");if(!node){node=document.createElement(key==="image"?"img":"video");if(i){node.controls=true;node.preload="none"}box.append(node)}if(node.getAttribute("src")!==url)node.src=url}
+await refreshHistory();
 if(s.project===pid&&s.kind==="vocals"&&s.status==="complete"){let latest=await api(base());let key=latest.assets.vocals?.sha256;if(key&&key!==data.assets.vocals?.sha256){data.assets=latest.assets;await loadWaves();msg("Vocals ready")}}
 if(s.project===pid&&s.export&&s.export!==lastExport){lastExport=s.export;await exportsList();$("exports").value=s.export;showExport(s.export)}}}catch(e){msg(e.message)}finally{setTimeout(poll,2500)}}
 (async()=>{try{await Promise.all([projects(),loadArtists()]);let saved=localStorage.getItem("alina-project");if(saved&&Array.from($("projects").options).some(o=>o.value===saved)){$("projects").value=saved;await load(saved)}}catch(e){msg(e.message)}poll()})();
