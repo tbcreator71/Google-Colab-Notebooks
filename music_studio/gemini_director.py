@@ -10,6 +10,7 @@ from pathlib import Path
 import requests
 from .director import HEADER_FIELDS, SCENE_FIELDS, roles, effective_prompt
 from .artists import Artists
+from .queue import Cancelled
 from .store import atomic_json, fingerprint, digest
 
 VERSION="gemini-director-v4"
@@ -19,7 +20,10 @@ DEFAULT_MODEL="gemini-2.5-flash"
 BASE="https://generativelanguage.googleapis.com/v1beta/models/"
 MAX_BYTES=18*1024**2
 
-def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,consent=False,send_audio=False,send_references=False):
+def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,consent=False,send_audio=False,send_references=False,cancel=None,log=lambda message: None):
+    def check_cancel():
+        if cancel is not None and cancel.is_set(): raise Cancelled()
+    check_cancel()
     if consent is not True: raise ValueError("Explicit consent to send creative brief and lyrics to Google is required")
     if not key: raise ValueError("Configure GEMINI_API_KEY in Colab Secrets and restart Studio")
     if not isinstance(model,str) or not re.fullmatch(r"gemini-[a-zA-Z0-9.-]{1,80}",model): raise ValueError("Invalid Gemini model")
@@ -93,9 +97,12 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
     usage={}
     ordered=[s["id"] for s in timeline if s["id"] in targets]
     for offset in range(0,len(ordered),BATCH_SIZE):
+        check_cancel()
+        log(f"Gemini batch {offset//BATCH_SIZE+1}/{(len(ordered)+BATCH_SIZE-1)//BATCH_SIZE}: {min(offset+BATCH_SIZE,len(ordered))}/{len(ordered)} scenes")
         batch=ordered[offset:offset+BATCH_SIZE]
         batch_path=folder/(cache_key+"-batch-"+str(offset)+".json")
         if batch_path.exists():
+            log("Reusing validated Gemini batch")
             saved=json.loads(batch_path.read_text())
             plan=saved["plan"]
             batch_usage=saved["usage"]
@@ -144,6 +151,8 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
         director.validate(pid,{**plan,"scenes":[combined[s["id"]] for s in timeline]})
         atomic_json(batch_path,{"plan":plan,"usage":batch_usage})
         generated.update(rows)
+        log(f"Gemini checkpoint saved: {len(generated)}/{len(ordered)} scenes")
+        check_cancel()
         for k,v in batch_usage.items():
             if type(v) is int: usage[k]=usage.get(k,0)+v
     plan["scenes"]=[generated[s["id"]] if s["id"] in targets else preserved[s["id"]] for s in timeline]
