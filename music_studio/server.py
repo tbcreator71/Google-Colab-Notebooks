@@ -301,7 +301,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/build")
     def build_info():
-        return {"version":"0.5.8","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
+        return {"version":"0.5.9","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
 
     @app.get("/api/director/provider")
     def director_provider():
@@ -536,9 +536,22 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         if digest(path)!=record["sha256"]: raise ValueError("Corrupt export")
         return FileResponse(path,media_type="video/mp4")
 
+    def comfy_log_tail():
+        path=work.parent/"COMFY_PROCESS.log"
+        try:
+            with path.open("rb") as stream:
+                stream.seek(max(0,path.stat().st_size-16000))
+                raw=stream.read().decode("utf-8",errors="replace")
+            return [safe_log(line) for line in raw.replace("\\r","\\n").splitlines()[-80:]]
+        except OSError: return []
+
     @app.get("/api/diagnostics")
     def diagnostic_report():
-        return {"version":"0.5.8","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"logs":[safe_log(x) for x in list(logs)]}
+        return {"version":"0.5.9","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"comfy_process_tail":comfy_log_tail(),"logs":[safe_log(x) for x in list(logs)]}
+
+    @app.get("/api/comfy-progress")
+    def comfy_progress():
+        return {"lines":comfy_log_tail()[-12:]}
 
     @app.get("/api/operation")
     def operation_status():
