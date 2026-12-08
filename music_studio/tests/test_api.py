@@ -41,7 +41,7 @@ class ApiTests(unittest.TestCase):
         b=io.BytesIO()
         with wave.open(b,"wb") as w:
             w.setnchannels(1);w.setsampwidth(2);w.setframerate(8000)
-            w.writeframes(b"\\x00\\x00"*16000)
+            w.writeframes(bytes(32000))
         for role in ("master","vocals"):
             self.post(base+"/assets/"+role,files={"file":("test.wav",b.getvalue(),"audio/wav")})
         scenes=self.post(base+"/timeline",json={"seconds":1})
