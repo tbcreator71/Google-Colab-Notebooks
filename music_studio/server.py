@@ -25,6 +25,7 @@ from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .identity import FaceEngine
 from .identity_refs import IdentityProfiles
+from .identity_policy import resolve as resolve_identity, classify as classify_identity
 from .telemetry import Telemetry
 from .native_proxy import install_native
 from .queue import Cancelled
@@ -68,7 +69,14 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     def config(pid):
         local=project.project(pid)/'generation.json'
         defaults=Path(root)/'_generation_defaults.json'
-        if local.exists(): return json.loads(local.read_text())
+        if local.exists():
+            saved=json.loads(local.read_text())
+            # New variants are compatible only when the saved model inventory agrees.
+            if defaults.exists() and not saved.get('flux_variants'):
+                current=json.loads(defaults.read_text())
+                if saved.get('model_inventory',{}).get('flux')==current.get('model_inventory',{}).get('flux'):
+                    saved['flux_variants']=current.get('flux_variants',{})
+            return saved
         if defaults.exists(): return json.loads(defaults.read_text())
         return {}
 
@@ -197,6 +205,22 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             if not isinstance(primary,str) or not isinstance(alternates,list) or not all(isinstance(x,str) for x in alternates) or not isinstance(purposes,dict) or not all(isinstance(x,str) for x in purposes.values()):
                 raise ValueError("Invalid enrollment request")
             return profiles.enroll(artist,primary,alternates,purposes)
+
+    @app.get("/api/projects/{pid}/identity/conditioning")
+    def conditioning_preview(pid:str):
+        data=project.read(pid)
+        settings=config(pid)
+        rows=[]
+        for scene in data["scenes"]:
+            try:
+                result=resolve_identity(project,pid,scene,settings)
+                if result is None:
+                    rows.append({"scene":scene["id"],"status":"legacy",**classify_identity(scene,data.get("artist",{}).get("name",""))})
+                else:
+                    rows.append({"scene":scene["id"],"status":"ready","framing":result["framing"],"expectation":result["expectation"],"reason":result["reason"],"references":[{k:v for k,v in e.items() if k!="path"} for e in result["entries"]]})
+            except (ValueError,OSError) as exc:
+                rows.append({"scene":scene["id"],"status":"error","error":str(exc)})
+        return rows
 
     @app.get("/api/projects/{pid}/artist/status")
     def artist_status(pid:str):
