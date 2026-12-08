@@ -391,12 +391,12 @@ action("enrollIdentity",async()=>{
  const result=await api("/api/artists/"+encodeURIComponent(id)+"/identity",{primary,alternates:alternate?[alternate]:[],purposes:Object.fromEntries(Array.from($("identityPurposes").querySelectorAll("select")).filter(x=>x.value!=="unknown").map(x=>[x.dataset.role,x.value]))});
  await loadArtists(id);
  if(pid)await checkIdentity();
- msg("Face enrolled. Assign / refresh project identity to attach the new profile.");
+ msg("Face enrolled. Click Assign / refresh project identity to update the project and unlocked scenes.");
  }finally{$("enrollIdentity").disabled=false}
 });
 action("createArtist",async()=>{const a=await api("/api/artists",{name:$("artistName").value});await loadArtists(a.id)});
 action("uploadArtist",async()=>{const id=$("artists").value,f=$("artistFile").files[0];if(!id||!f)throw Error("Choose an artist and reference image");const b=new FormData();b.append("file",f);await api("/api/artists/"+encodeURIComponent(id)+"/references/"+encodeURIComponent($("artistRole").value),b);await loadArtists(id);if(pid){await checkIdentity();msg("Reference uploaded. If this artist is assigned to the project, check integrity and refresh project identity if needed.")}});
-action("attachArtist",async()=>{const projectId=pid,id=$("artists").value;if(!projectId||!id)throw Error("Open a project and choose an artist");if(data.scenes.length)await api(base()+"/timeline",{scenes:data.scenes});await api(base()+"/artist",{artist:id});await load(projectId);msg("Artist identity snapshot assigned")});
+action("attachArtist",async()=>{const projectId=pid,id=$("artists").value;if(!projectId||!id)throw Error("Open a project and choose an artist");if(data.scenes.length)await api(base()+"/timeline",{scenes:data.scenes});await api(base()+"/artist",{artist:id});await load(projectId);msg("Artist identity refreshed in project and unlocked structured scenes. Locked scenes and old results retained.")});
 async function checkIdentity(){
  if(!pid)return;
  const current=pid;
