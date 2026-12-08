@@ -35,6 +35,17 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.get("/api/health")["status"],"ok")
         self.assertIn("disk_free",self.get("/api/telemetry"))
 
+    def test_diagnostic_report(self):
+        missing="/api/projects/nonexistent"
+        response=self.client.get(missing,auth=self.auth)
+        self.assertEqual(response.status_code,404)
+        self.assertEqual(response.json()["endpoint"],missing)
+        report=self.get("/api/diagnostics")
+        self.assertEqual(report["version"],"0.5.5")
+        self.assertTrue(any(r["path"]==missing and r["status"]==404 for r in report["requests"]))
+        self.assertNotIn("test-password-123456",str(report))
+        self.assertEqual(self.client.get("/api/diagnostics").status_code,401)
+
     def test_configured_short_password(self):
         with tempfile.TemporaryDirectory() as tmp:
             root=Path(tmp)
