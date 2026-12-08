@@ -52,6 +52,7 @@ class Director:
         master=self.project.asset_path(pid,"master")
         total=master_frames(master)
         scenes=data["scenes"] or segment(master,seconds)
+        if len(scenes)>1000: raise ValueError("Too many scenes; use longer scene durations")
         activity=None
         if "vocals" in data["assets"]:
             activity=suggest_modes(master,self.project.asset_path(pid,"vocals"),scenes)
@@ -72,7 +73,9 @@ class Director:
         if type(plan["fps"]) is not int or plan["fps"]!=25 or type(plan["total_frames"]) is not int or plan["total_frames"]!=total: raise ValueError("Timeline header mismatch")
         scenes=plan["scenes"]
         if not isinstance(scenes,list) or not 1<=len(scenes)<=1000: raise ValueError("Invalid scene count")
+        if len(json.dumps(plan,ensure_ascii=False).encode("utf-8"))>16*1024**2: raise ValueError("Storyboard exceeds 16 MiB")
         previous={s["id"]:s for s in data["scenes"]}
+        allowed_roles=set(roles(data))
         clean=[]
         for row in scenes:
             if not isinstance(row,dict) or set(row)!=SCENE_FIELDS: raise ValueError("Invalid scene fields")
@@ -90,13 +93,13 @@ class Director:
             refs=row["references"]
             if not isinstance(refs,dict): raise ValueError("Invalid reference map")
             for key,role in refs.items():
-                if key not in {"reference_1","reference_2","reference_3","reference_4"} or not isinstance(role,str) or role not in roles(data): raise ValueError("Unknown reference role")
+                if key not in {"reference_1","reference_2","reference_3","reference_4"} or not isinstance(role,str) or role not in allowed_roles: raise ValueError("Unknown reference role")
             old=previous.get(sid,{})
             if old.get("locked"): clean.append(copy.deepcopy(old))
             else: clean.append({**old,**copy.deepcopy(row),"prompt":row["image_prompt"]})
         validate_timeline(scenes,total)
         validate_timeline(clean,total)
-        if previous and [(s["id"],s["start_frame"],s["end_frame"]) for s in clean]!=[(s["id"],s["start_frame"],s["end_frame"]) for s in data["scenes"]]:
+        if previous and [(s["id"],s["start_frame"],s["end_frame"]) for s in scenes]!=[(s["id"],s["start_frame"],s["end_frame"]) for s in data["scenes"]]:
             raise ValueError("Import must preserve existing scene IDs and boundaries")
         return data,clean
 
