@@ -2,6 +2,9 @@
 import base64
 import io
 import copy
+import time
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import json
 import re
 import subprocess
@@ -20,6 +23,54 @@ DEFAULT_MODEL="gemini-3.5-flash-lite"
 BASE="https://generativelanguage.googleapis.com/v1beta/models/"
 MAX_BYTES=18*1024**2
 
+RETRYABLE={500,502,503,504}
+MAX_ATTEMPTS=5
+MAX_RETRY_DELAY=120
+
+def retry_delay(response,attempt):
+    delay=min(60,5*2**attempt)
+    value=response.headers.get("Retry-After") if response is not None else None
+    if isinstance(value,str):
+        try:
+            requested=float(value)
+        except ValueError:
+            try: requested=(parsedate_to_datetime(value)-datetime.now(timezone.utc)).total_seconds()
+            except (ValueError,TypeError,OverflowError): requested=0
+        if requested>MAX_RETRY_DELAY:
+            raise ValueError("Google requested a longer retry delay; retry later. Completed batches retained.")
+        delay=max(delay,requested)
+    return delay
+
+def request_with_retry(method,url,*,cancel=None,log=lambda message: None,**kwargs):
+    for attempt in range(MAX_ATTEMPTS):
+        if cancel is not None and cancel.is_set(): raise Cancelled()
+        try:
+            response=method(url,**kwargs)
+        except requests.RequestException:
+            # Delivery may be ambiguous; don't automatically duplicate potentially billable requests.
+            raise ValueError("Gemini connection failed or timed out; completed batches retained") from None
+        if response.status_code not in RETRYABLE or attempt==MAX_ATTEMPTS-1:
+            return response
+        delay=retry_delay(response,attempt)
+        log(f"Gemini HTTP {response.status_code}; retry {attempt+2}/{MAX_ATTEMPTS} in {delay:.0f}s (same model)")
+        if cancel is not None:
+            if cancel.wait(delay): raise Cancelled()
+        else: time.sleep(delay)
+
+def provider_error(response,model):
+    # Expose only Google's canonical status, not arbitrary echoed request text or credentials.
+    status=""
+    try:
+        candidate=response.json().get("error",{}).get("status","")
+        if isinstance(candidate,str) and re.fullmatch(r"[A-Z_]{1,60}",candidate): status=" "+candidate
+    except (ValueError,TypeError,AttributeError): pass
+    code=response.status_code
+    explanation={503:"Google service overloaded or unavailable; retry later or explicitly choose another listed model",
+        500:"Google internal service error",502:"Google gateway error",504:"Google gateway timeout",
+        404:"Model or endpoint unavailable; refresh model catalog",403:"API access denied",
+        429:"Quota or rate limit reached; check Google AI Studio",400:"Google rejected request parameters or media"}.get(code,"Google rejected the request")
+    return f"Gemini {model}: HTTP {code}{status}. {explanation}. Completed batches retained."
+
 def list_models(key):
     """Discover general-purpose Gemini text generation candidates; listing is not access proof."""
     if not key: raise ValueError("Configure GEMINI_API_KEY")
@@ -30,7 +81,7 @@ def list_models(key):
         params={"pageSize":100}
         if token: params["pageToken"]=token
         try:
-            response=requests.get(BASE.rstrip("/"),headers={"x-goog-api-key":key},params=params,timeout=(10,30),allow_redirects=False)
+            response=request_with_retry(requests.get,BASE.rstrip("/"),headers={"x-goog-api-key":key},params=params,timeout=(10,30),allow_redirects=False)
         except requests.RequestException:
             raise ValueError("Gemini model discovery connection failed") from None
         if response.status_code!=200: raise ValueError(f"Gemini model discovery HTTP {response.status_code}")
@@ -52,12 +103,12 @@ def probe_model(key,model):
     """Verify JSON generation with synthetic text only, before transmitting assets."""
     if not isinstance(model,str) or not re.fullmatch(r"gemini-[a-zA-Z0-9.-]{1,80}",model): raise ValueError("Invalid Gemini model")
     try:
-        response=requests.post(BASE+model+":generateContent",headers={"x-goog-api-key":key},
+        response=request_with_retry(requests.post,BASE+model+":generateContent",headers={"x-goog-api-key":key},
             json={"contents":[{"parts":[{"text":"Return JSON: {\\\"ready\\\":true}"}]}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":1024}},
             timeout=(10,60),allow_redirects=False)
     except requests.RequestException:
         raise ValueError("Gemini model check connection failed") from None
-    if response.status_code!=200: raise ValueError(f"Gemini model {model} failed availability check (HTTP {response.status_code}); choose another listed model. No project content sent.")
+    if response.status_code!=200: raise ValueError(provider_error(response,model)+" No project content sent.")
     try:
         parts=response.json()["candidates"][0]["content"]["parts"]
         result=json.loads("".join(p.get("text","") for p in parts if not p.get("thought")))
@@ -159,11 +210,11 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             payload={"contents":[{"role":"user","parts":batch_parts}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":32768}}
             if len(json.dumps(payload).encode())>MAX_BYTES: raise ValueError("Gemini request exceeds inline size limit")
             try:
-                response=requests.post(BASE+model+":generateContent",headers={"x-goog-api-key":key},json=payload,timeout=(10,180),allow_redirects=False)
+                response=request_with_retry(requests.post,BASE+model+":generateContent",headers={"x-goog-api-key":key},json=payload,timeout=(10,180),allow_redirects=False,cancel=cancel,log=log)
             except requests.RequestException:
                 raise ValueError("Gemini connection failed or timed out; completed batches retained") from None
             if response.status_code==429: raise ValueError("Gemini quota or rate limit reached; completed batches retained. Retry the same settings after checking quota.")
-            if response.status_code!=200: raise ValueError(f"Gemini returned HTTP {response.status_code}; check key, model availability and account quota")
+            if response.status_code!=200: raise ValueError(provider_error(response,model))
             try:
                 body=response.json()
                 candidate=body["candidates"][0]
