@@ -158,7 +158,7 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             if role in data["assets"]:
                 path=director.project.asset_path(pid,role)
             else:
-                path=library.reference(artist["id"],artist["references"][role])
+                path=library.reference(artist["id"],artist["references"][role],role)
             refs.append((role,path,digest(path)))
         if not refs: raise ValueError("No reference images attached to project")
         if len(refs)>8: raise ValueError("At most eight reference images can be sent in one request")
