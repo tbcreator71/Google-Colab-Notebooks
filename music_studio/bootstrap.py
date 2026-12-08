@@ -19,7 +19,7 @@ def bootstrap(root,comfy_root,inventory,provenance,reference_count=2):
         return Path(r["target"]).name
     defaults={"model_inventory":inventory,"references":{f"reference_{i}":f"reference_{i}" for i in range(1,reference_count+1)},"settings":{}}
     if inventory.get("flux"):
-        models={"transformer":model("flux","diffusion_models","flux2_dev"),"encoder":model("flux","text_encoders","mistral"),"vae":model("flux","vae","flux2-vae")}
+        models={"transformer":model("flux","diffusion_models","flux-2-klein-4b"),"encoder":model("flux","text_encoders","qwen_3_4b"),"vae":model("flux","vae","flux2-vae")}
         defaults["flux"]=register_flux(registry,models,provenance["flux"]["revision"],reference_count)
         defaults["settings"]["flux"]={"width":1280,"height":720,"spatial_multiple":16}
     if inventory.get("ltx"):
