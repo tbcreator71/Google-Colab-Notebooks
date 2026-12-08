@@ -74,11 +74,12 @@ class Store:
         self.read(pid)
         version = uuid.uuid4().hex
         dest = p / "results" / identifier(sid) / kind / version
-        dest.mkdir(parents=True)
         source = Path(source)
         suffix = source.suffix.lower()
-        if suffix not in (".png", ".jpg", ".jpeg", ".webp", ".mp4", ".mkv"):
-            raise ValueError("Unsupported media suffix")
+        allowed={"image":{".png",".jpg",".jpeg",".webp"},"video":{".mp4",".mkv",".webm"}}
+        if suffix not in allowed[kind]:
+            raise ValueError("Unsupported media suffix for "+kind)
+        dest.mkdir(parents=True)
         output = dest / ("media" + suffix)
         partial = dest / "media.partial"
         expected = digest(source)
