@@ -52,3 +52,6 @@ Structured shots already contain the generation contract. Remove the redundant G
 
 ## v0.7.4 — Offline recovery
 Find completed structured shot checkpoint sets without a Gemini key, model probe or matching original cache settings. Revalidate against current production and unlocked scene IDs, assemble a reviewable draft; never auto-apply. Older checkpoint files do not contain original timing or production metadata; recovery uses current timeline and requires explicit review. Disable redundant timeline creation and explain exact vocal duration mismatch and safe re-extraction. Live recovery and final CI pending.
+
+## v0.7.5 — Reference repair propagation
+Explicit Assign / refresh updates verified library references in the project and creates replacement production revisions for unlocked scenes, preserving shot contracts, original revisions and generated media. Changed reference uploads invalidate stale enrollment pointers. Locked scenes retain their pinned references. No checksum bypass. Live Drive repair remains unverified.
