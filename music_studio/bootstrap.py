@@ -20,7 +20,8 @@ def bootstrap(root,comfy_root,inventory,provenance,reference_count=2):
     defaults={"model_inventory":inventory,"references":{f"reference_{i}":f"reference_{i}" for i in range(1,reference_count+1)},"settings":{}}
     if inventory.get("flux"):
         models={"transformer":model("flux","diffusion_models","flux-2-klein-4b"),"encoder":model("flux","text_encoders","qwen_3_4b"),"vae":model("flux","vae","flux2-vae")}
-        defaults["flux"]=register_flux(registry,models,provenance["flux"]["revision"],reference_count)
+        defaults["flux_variants"]={str(count):register_flux(registry,models,provenance["flux"]["revision"],count) for count in range(5)}
+        defaults["flux"]=defaults["flux_variants"][str(reference_count)]
         defaults["settings"]["flux"]={"width":1280,"height":720,"spatial_multiple":16}
     if inventory.get("ltx"):
         models={"transformer":model("ltx","diffusion_models","distilled-transformer"),"encoder":model("ltx","text_encoders","gemma4-12b"),"video_vae":model("ltx","vae","video-vae-conv"),"audio_vae":model("ltx","vae","audio-vae"),"upscaler":model("ltx","latent_upscale_models","spatial-upscaler")}
