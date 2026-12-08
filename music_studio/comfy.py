@@ -40,7 +40,7 @@ class Comfy:
     def info(self):
         return self.request("GET","/object_info").json()
 
-    def validate(self,graph):
+    def validate(self,graph,check_assets=True):
         info=self.info()
         missing={n["class_type"] for n in graph.values()}-set(info)
         if missing: raise ValueError("Missing ComfyUI nodes: "+", ".join(sorted(missing)))
@@ -49,6 +49,21 @@ class Comfy:
             allowed=set(schema.get("required",{}))|set(schema.get("optional",{}))
             unknown=set(node["inputs"])-allowed
             if unknown: raise ValueError(f"Node {key}: unknown inputs {unknown}")
+            absent=set(schema.get("required",{}))-set(node["inputs"])
+            if absent: raise ValueError(f"Node {key}: missing required inputs {absent}")
+            fields={**schema.get("required",{}),**schema.get("optional",{})}
+            for field,value in node["inputs"].items():
+                spec=fields[field]
+                if not isinstance(spec,(list,tuple)) or not spec: continue
+                expected=spec[0]
+                if isinstance(value,list) and len(value)==2 and isinstance(value[0],str) and type(value[1]) is int:
+                    source,index=value
+                    if source not in graph: raise ValueError(f"Node {key}.{field}: missing source {source}")
+                    outputs=info[graph[source]["class_type"]].get("output",[])
+                    if not 0<=index<len(outputs): raise ValueError(f"Node {key}.{field}: invalid output index {index}")
+                elif isinstance(expected,list):
+                    if not check_assets and node["class_type"] in ("LoadImage","LoadAudio") and field in ("image","audio"): continue
+                    if value not in expected: raise ValueError(f"Node {key}.{field}: unavailable choice {value!r}")
 
     def stage(self,source):
         source=Path(source)
