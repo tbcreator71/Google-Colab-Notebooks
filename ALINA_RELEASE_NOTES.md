@@ -28,3 +28,6 @@ ComfyUI uses automatic VRAM management by default, rather than forced low-VRAM m
 
 ## v0.6.0
 Default image model is FLUX.2 Klein 4B distilled, with Qwen3 4B encoder and four-step sampling. Existing FLUX Dev files and prior results are retained. Run model installation (cell 4, profile both or flux) before launch. LTX models are unchanged. Live GPU acceptance remains pending.
+
+## v0.6.2 — M1 identity enrollment
+CPU YuNet/SFace enrollment; verified upstream LFS sizes and SHA256; immutable profiles and contextual face crops; project snapshot pinning; basic enrollment UI and mocked regression tests. YuNet directory license MIT, SFace directory Apache-2.0. No automatic generated-image scoring or retries yet. Live enrollment and threshold calibration pending.
