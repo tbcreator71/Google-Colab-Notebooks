@@ -46,6 +46,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     pipeline=Pipeline(project,workflows,queue,work)
     operation=threading.Lock()
     state={"status":"idle"}
+    completed_draft=None
     logs=deque(maxlen=400)
     request_logs=deque(maxlen=200)
     def safe_log(value):
@@ -69,14 +70,23 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         return {}
 
     def launch(pid,kind,fn):
+        nonlocal completed_draft
         if not operation.acquire(blocking=False): raise HTTPException(409,'Operation already active')
         queue.cancel_event.clear()
         state.clear(); state.update(status='running',project=pid,kind=kind)
         def worker():
+            nonlocal completed_draft
             try:
                 result=fn()
                 if kind=='director':
-                    state.update(status='complete',draft=result['cache_key'])
+                    # Retain the validated result in memory as well as on Drive.
+                    key=result["cache_key"]
+                    completed_draft=(pid,key,result)
+                    path=project.project(pid)/"gemini-drafts"/(key+".json")
+                    if not path.is_file():
+                        logs.append("Director draft file not visible after save; restoring from completed result")
+                        atomic_json(path,result)
+                    state.update(status='complete',draft=key)
                 elif isinstance(result,dict):
                     statuses=[i['status'] for i in result['items']]
                     state.update(status='complete' if all(x=='complete' for x in statuses) else 'incomplete')
@@ -281,7 +291,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/build")
     def build_info():
-        return {"version":"0.5.5","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
+        return {"version":"0.5.6","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
 
     @app.get("/api/director/provider")
     def director_provider():
@@ -350,7 +360,18 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         with lock:
             project.read(pid)
             path=project.project(pid)/"gemini-drafts"/(identifier(draft)+".json")
-            record=json.loads(path.read_text())
+            try:
+                record=json.loads(path.read_text())
+            except FileNotFoundError:
+                if completed_draft is not None and completed_draft[:2]==(pid,draft):
+                    record=completed_draft[2]
+                    director.validate(pid,record["plan"])
+                    path.parent.mkdir(parents=True,exist_ok=True)
+                    atomic_json(path,record)
+                    logs.append("Recovered completed Gemini draft from live worker memory")
+                else:
+                    batches=len(list(path.parent.glob(identifier(draft)+"-batch-*.json")))
+                    raise HTTPException(404,detail=f"Completed draft unavailable; {batches} saved batches found. Use Recover latest draft or retry identical generation settings. No existing storyboard was changed.")
             if record.get("cache_key")!=draft: raise ValueError("Invalid completed draft")
             return {**record,"preview":director.preview(pid,record["plan"]),
                     "warning":"Gemini creative interpretation; verify scene timing and visual continuity."}
@@ -507,7 +528,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/diagnostics")
     def diagnostic_report():
-        return {"version":"0.5.5","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"logs":[safe_log(x) for x in list(logs)]}
+        return {"version":"0.5.6","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"logs":[safe_log(x) for x in list(logs)]}
 
     @app.get("/api/operation")
     def operation_status():
