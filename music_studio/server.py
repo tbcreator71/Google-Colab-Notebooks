@@ -176,7 +176,17 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     def artist_reference(artist:str,role:str):
         entry=artists.read(artist)["references"].get(identifier(role))
         if not entry: raise HTTPException(404,"Reference not found")
-        return FileResponse(artists.reference(artist,entry))
+        return FileResponse(artists.reference(artist,entry,role))
+
+    @app.get("/api/projects/{pid}/artist/status")
+    def artist_status(pid:str):
+        data=project.read(pid)
+        identity=data.get("artist")
+        if not identity: return {"attached":False,"references":[],"library_changed":False}
+        current=artists.read(identity["id"])
+        return {"attached":True,"references":artists.status(identity["id"],identity["references"]),
+                "library_changed":current["references"]!=identity["references"],
+                "library_references":artists.status(identity["id"],current["references"])}
 
     @app.post("/api/projects/{pid}/artist")
     def attach_artist(pid:str,data:dict):
@@ -291,7 +301,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/build")
     def build_info():
-        return {"version":"0.5.6","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
+        return {"version":"0.5.7","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
 
     @app.get("/api/director/provider")
     def director_provider():
@@ -528,7 +538,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/diagnostics")
     def diagnostic_report():
-        return {"version":"0.5.6","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"logs":[safe_log(x) for x in list(logs)]}
+        return {"version":"0.5.7","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"logs":[safe_log(x) for x in list(logs)]}
 
     @app.get("/api/operation")
     def operation_status():
