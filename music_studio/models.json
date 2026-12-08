@@ -3,21 +3,21 @@
   "profiles": {
     "flux": [
       {
-        "repo": "Comfy-Org/Flux-2-Dev",
-        "file": "split_files/diffusion_models/flux2_dev_fp8mixed.safetensors",
-        "revision": "be27b9cf1b7212b3a281c2abbd9ecf6985242bb8",
-        "target": "diffusion_models/flux2_dev_fp8mixed.safetensors"
+        "repo": "Comfy-Org/Flux-2-Klein-4B",
+        "file": "split_files/diffusion_models/flux-2-klein-4b.safetensors",
+        "revision": "main",
+        "target": "diffusion_models/flux-2-klein-4b.safetensors"
       },
       {
-        "repo": "Comfy-Org/Flux-2-Dev",
-        "file": "split_files/text_encoders/mistral_3_small_flux2_fp8.safetensors",
-        "revision": "be27b9cf1b7212b3a281c2abbd9ecf6985242bb8",
-        "target": "text_encoders/mistral_3_small_flux2_fp8.safetensors"
+        "repo": "Comfy-Org/Flux-2-Klein-4B",
+        "file": "split_files/text_encoders/qwen_3_4b.safetensors",
+        "revision": "main",
+        "target": "text_encoders/qwen_3_4b.safetensors"
       },
       {
-        "repo": "Comfy-Org/Flux-2-Dev",
+        "repo": "Comfy-Org/Flux-2-Klein-4B",
         "file": "split_files/vae/flux2-vae.safetensors",
-        "revision": "be27b9cf1b7212b3a281c2abbd9ecf6985242bb8",
+        "revision": "main",
         "target": "vae/flux2-vae.safetensors"
       }
     ],
