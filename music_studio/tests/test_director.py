@@ -1,5 +1,8 @@
 """CPU-only end-to-end director API tests."""
 import copy
+import json
+from unittest.mock import patch, Mock
+import requests
 import io
 import tempfile
 import unittest
@@ -14,7 +17,7 @@ class DirectorTests(unittest.TestCase):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root=Path(tmp.name)
-        self.client=TestClient(create_app(root/"projects",root/"work",root/"comfy","director-test-password"))
+        self.client=TestClient(create_app(root/"projects",root/"work",root/"comfy","director-test-password",gemini_key="mock-key"))
         self.addCleanup(self.client.close)
         self.auth=("studio","director-test-password")
         p=self.post("/api/projects",{"name":"Director test"})
@@ -92,30 +95,37 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(effective_prompt(result[0],"video"),"Keep me")
         self.assertEqual(result[1]["video_prompt"],"Slow camera movement")
 
-    def test_local_generation_and_selective_regeneration(self):
-        brief=self.get("/api/director/presets/concert")
-        self.post(self.base+"/creative-brief",brief)
-        draft=self.post(self.base+"/director/generate",{"variation":0})
-        self.assertIn("template",draft["warning"])
-        self.assertEqual(self.get(self.base)["scenes"],self.original)
-        scenes=self.post(self.base+"/director/import-apply",draft["plan"])["scenes"]
-        self.assertTrue(all("burgundy" in s["image_prompt"] for s in scenes))
-        self.assertTrue(all(s["mode"]=="cinematic" for s in scenes))
-        new=self.post(self.base+"/director/generate",{"selected":[scenes[1]["id"]],"variation":1})
-        self.assertEqual(new["preview"]["changed"],[scenes[1]["id"]])
-        updated=self.post(self.base+"/director/import-apply",new["plan"])["scenes"]
-        self.assertEqual(updated[0],scenes[0])
-        self.assertNotEqual(updated[1]["image_prompt"],scenes[1]["image_prompt"])
-        updated[0]["locked"]=True
-        self.post(self.base+"/timeline",{"scenes":updated})
-        locked=self.post(self.base+"/director/generate",{"variation":2})
-        self.assertEqual(locked["preview"]["scenes"][0],updated[0])
+    def test_gemini_generation_and_cache(self):
+        self.post(self.base+"/creative-brief",self.get("/api/director/presets/concert"))
+        plan=self.plan()
+        response=Mock(status_code=200)
+        response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(plan)}]}}]}
+        with patch("music_studio.gemini_director.requests.post",return_value=response) as call:
+            draft=self.post(self.base+"/director/generate",{"consent":True})
+            self.assertEqual(draft["plan"],plan)
+            self.assertEqual(self.get(self.base)["scenes"],self.original)
+            self.assertEqual(self.post(self.base+"/director/generate",{"consent":True})["plan"],plan)
+            self.assertEqual(call.call_count,1)
+            self.assertEqual(call.call_args.kwargs["headers"]["x-goog-api-key"],"mock-key")
+            self.assertNotIn("mock-key",json.dumps(draft))
+            self.assertEqual(len(call.call_args.kwargs["json"]["contents"][0]["parts"]),1)
+        self.post(self.base+"/director/import-apply",draft["plan"])
 
-    def test_local_invalid_requests(self):
-        self.post(self.base+"/director/generate",{},400)
-        self.post(self.base+"/creative-brief",{"concept":"Concert"})
-        for settings in ({"variation":-1},{"variation":True},{"selected":["unknown"]},{"selected":[]},{"unexpected":1}):
-            self.post(self.base+"/director/generate",settings,400)
+    def test_gemini_invalid_requests(self):
+        with patch("music_studio.gemini_director.requests.post") as call:
+            for settings in ({},{"consent":True,"variation":-1},{"consent":True,"model":"bad/url"},{"consent":True,"selected":["unknown"]},{"consent":True,"send_audio":"yes"},{"unexpected":1}):
+                self.post(self.base+"/director/generate",settings,400)
+            call.assert_not_called()
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+
+    def test_gemini_provider_errors(self):
+        for response in (Mock(status_code=429),Mock(status_code=403),Mock(status_code=200)):
+            response.json.return_value={"candidates":[]}
+            with patch("music_studio.gemini_director.requests.post",return_value=response):
+                self.post(self.base+"/director/generate",{"consent":True},400)
+        with patch("music_studio.gemini_director.requests.post",side_effect=requests.Timeout("private detail")):
+            result=self.post(self.base+"/director/generate",{"consent":True},400)
+            self.assertNotIn("private detail",str(result))
         self.assertEqual(self.get(self.base)["scenes"],self.original)
 
     def test_auth(self):
