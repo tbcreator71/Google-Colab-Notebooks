@@ -1,5 +1,7 @@
 """CPU-only end-to-end director API tests."""
 import copy
+import threading
+import time
 import json
 from unittest.mock import patch, Mock
 import requests
@@ -210,6 +212,78 @@ class DirectorTests(unittest.TestCase):
         response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(plan)}]}}]}
         with patch("music_studio.gemini_director.requests.post",return_value=response):
             self.post(self.base+"/director/generate",{"consent":True},400)
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+
+    def wait_director(self):
+        deadline=time.monotonic()+15
+        while time.monotonic()<deadline:
+            state=self.get("/api/operation")
+            if state["status"]!="running" and not self.get("/api/health")["operation_active"]:
+                return state
+            time.sleep(.025)
+        self.fail("Director worker did not finish")
+
+    def test_async_draft_recovery(self):
+        plan=self.plan()
+        response=Mock(status_code=200)
+        response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(plan)}]}}]}
+        entered=threading.Event()
+        release=threading.Event()
+        def remote(*args,**kwargs):
+            entered.set()
+            if not release.wait(10): raise RuntimeError("Test release timed out")
+            return response
+        with patch("music_studio.gemini_director.requests.post",side_effect=remote):
+            try:
+                state=self.post(self.base+"/director/start",{"consent":True})
+                self.assertEqual(state["kind"],"director")
+                self.assertTrue(entered.wait(5))
+                self.assertEqual(self.get("/api/operation")["status"],"running")
+                self.post(self.base+"/director/start",{"consent":True},409)
+                self.post(self.base+"/creative-brief",{"concept":"Conflict"},409)
+            finally:
+                release.set()
+            finished=self.wait_director()
+        self.assertEqual(finished["status"],"complete",finished)
+        drafts=self.get(self.base+"/director/drafts")
+        self.assertEqual(len(drafts),1)
+        self.assertEqual(drafts[0]["cache_key"],finished["draft"])
+        recovered=self.get(self.base+"/director/drafts/"+finished["draft"])
+        self.assertEqual(recovered["plan"],plan)
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+        self.post(self.base+"/director/import-apply",recovered["plan"])
+        self.assertEqual(self.get(self.base+"/director/drafts"),[])
+
+    def test_async_cancel_retains_checkpoint(self):
+        plan=self.plan()
+        entered=threading.Event()
+        release=threading.Event()
+        def response_for(row):
+            response=Mock(status_code=200)
+            response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps({**plan,"scenes":[row]})}]}}]}
+            return response
+        def remote(*args,**kwargs):
+            entered.set()
+            if not release.wait(10): raise RuntimeError("Test release timed out")
+            return response_for(plan["scenes"][0])
+        with patch("music_studio.gemini_director.BATCH_SIZE",1):
+            with patch("music_studio.gemini_director.requests.post",side_effect=remote) as call:
+                try:
+                    self.post(self.base+"/director/start",{"consent":True})
+                    self.assertTrue(entered.wait(5))
+                    self.post("/api/cancel",{})
+                finally:
+                    release.set()
+                finished=self.wait_director()
+                self.assertEqual(finished["status"],"cancelled",finished)
+                self.assertEqual(call.call_count,1)
+            self.assertEqual(self.get(self.base+"/director/drafts"),[])
+            with patch("music_studio.gemini_director.requests.post",return_value=response_for(plan["scenes"][1])) as call:
+                self.post(self.base+"/director/start",{"consent":True})
+                finished=self.wait_director()
+                self.assertEqual(finished["status"],"complete",finished)
+                self.assertEqual(call.call_count,1)
+            self.assertEqual(self.get(self.base+"/director/drafts/"+finished["draft"])["plan"],plan)
         self.assertEqual(self.get(self.base)["scenes"],self.original)
 
     def test_auth(self):
