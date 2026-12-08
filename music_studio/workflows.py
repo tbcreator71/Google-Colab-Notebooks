@@ -29,7 +29,7 @@ class Workflows:
             node,field=targets[0]
             defaults[name]=graph[str(node)]["inputs"][field]
         bind(graph,bindings,defaults)
-        self.comfy.validate(graph)
+        self.comfy.validate(graph,check_assets=False)
         if not provenance.get("source") or not provenance.get("revision"):
             raise ValueError("Record upstream source and revision")
         record={"mode":mode,"graph":graph,"bindings":bindings,"output_node":str(output_node),"provenance":provenance}
