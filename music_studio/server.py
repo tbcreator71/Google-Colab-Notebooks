@@ -238,6 +238,18 @@ def create_app(root,work,comfy_root,password):
             ensure_idle()
             return director.save_brief(pid,data)
 
+    @app.post("/api/projects/{pid}/director/analyze")
+    def analyze_music(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            return director.analyze(pid,float(data.get("target",5)),float(data.get("minimum",3)),float(data.get("maximum",7)))
+
+    @app.post("/api/projects/{pid}/director/apply-analysis")
+    def apply_music_analysis(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            return director.apply_analysis(pid,data)
+
     @app.get("/api/projects/{pid}/director/packet")
     def planning_packet(pid:str):
         with lock:
