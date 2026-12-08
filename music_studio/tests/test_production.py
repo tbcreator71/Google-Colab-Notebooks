@@ -159,4 +159,16 @@ class ProductionTests(unittest.TestCase):
         self.assertNotIn("Artist One",row["image_prompt"])
         self.assertEqual(row["references"],{})
 
+    def test_explicit_artist_refresh_preserves_old_revision(self):
+        bible=self.production.draft(self.pid,"solo")
+        old=self.production.save(self.pid,bible,None)
+        path=self.root/"replacement.png"
+        Image.new("RGB",(32,32),"green").save(path)
+        newref=self.artists.upload(self.a,"portrait",path)
+        result=self.production.refresh_artist(self.pid,self.a)
+        self.assertNotEqual(old["revision"],result["production_revision"])
+        self.assertEqual(self.production.current(self.pid)["artist_snapshots"][self.a]["references"]["portrait"],newref)
+        self.assertEqual(self.project.read(self.pid)["artist"]["references"]["portrait"],newref)
+        self.assertEqual(self.production.load(self.pid,old["revision"]),old)
+
 if __name__=="__main__": unittest.main()
