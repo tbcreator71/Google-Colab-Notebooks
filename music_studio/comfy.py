@@ -127,7 +127,8 @@ class Comfy:
         result=self.request("POST","/prompt",json={"prompt":graph,"client_id":client}).json()
         pid=result["prompt_id"]
         self.log(f"Submitted {pid}, graph {fingerprint(graph)}")
-        deadline=time.monotonic()+timeout
+        started=time.monotonic()
+        deadline=started+timeout
         last=0
         while time.monotonic()<deadline:
             if cancel.is_set():
@@ -140,7 +141,7 @@ class Comfy:
                     raise RuntimeError("ComfyUI execution failed: "+str(status))
                 return self.output(history,output_node,kind)
             if time.monotonic()-last>=15:
-                self.log("Waiting for ComfyUI prompt "+pid)
+                self.log(f"ComfyUI prompt {pid}: elapsed {time.monotonic()-started:.0f}s; awaiting execution result")
                 last=time.monotonic()
             cancel.wait(2)
         self.cancel(pid)
