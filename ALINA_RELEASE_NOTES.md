@@ -55,3 +55,6 @@ Find completed structured shot checkpoint sets without a Gemini key, model probe
 
 ## v0.7.5 — Reference repair propagation
 Explicit Assign / refresh updates verified library references in the project and creates replacement production revisions for unlocked scenes, preserving shot contracts, original revisions and generated media. Changed reference uploads invalidate stale enrollment pointers. Locked scenes retain their pinned references. No checksum bypass. Live Drive repair remains unverified.
+
+## v0.7.6 — Automatic FLUX reference variants
+Resolve reference-count variants directly from the selected verified bundled base graph. Missing or incorrect entries in older project configurations no longer block generation. Keep selected model filenames and settings; reject incompatible custom graphs rather than silently substitute them. Check all five variants at startup. Add regression tests for missing and incorrect variant mappings. Live GPU validation pending.
