@@ -76,7 +76,7 @@ class Project(Store):
     def result_path(self,pid,record):
         return self.project(pid)/"results"/identifier(record["scene"])/identifier(record["kind"])/identifier(record["version"])/Path(record["file"]).name
 
-    def export(self,pid,inputs_by_scene,work,height=1080):
+    def export(self,pid,inputs_by_scene,work,height=1080,cancel=None,log=print):
         data=self.read(pid)
         clips={}
         versions={}
@@ -89,7 +89,11 @@ class Project(Store):
         dest=self.project(pid)/"exports"/uuid.uuid4().hex
         dest.mkdir(parents=True)
         out=dest/"music_video.mp4"
-        adjustments=assemble(self.asset_path(pid,"master"),data["scenes"],clips,out,work,height)
+        try:
+            adjustments=assemble(self.asset_path(pid,"master"),data["scenes"],clips,out,work,height,cancel=cancel,log=log)
+        except BaseException:
+            shutil.rmtree(dest)
+            raise
         record={"file":out.name,"sha256":digest(out),"height":height,"versions":versions,"adjustments":adjustments,"master":data["assets"]["master"],"timeline":fingerprint(data["scenes"])}
         atomic_json(dest/"complete.json",record)
         return out
