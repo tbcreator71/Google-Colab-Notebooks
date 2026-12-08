@@ -50,4 +50,33 @@ class EnrollmentTests(unittest.TestCase):
             self.profiles.enroll(self.artist,"reference_1",["reference_2"])
         self.assertIsNone(self.profiles.current(self.artist))
 
+    def test_scene_conditioning(self):
+        from music_studio.identity_policy import resolve
+        self.profiles.enroll(self.artist,"reference_1",purposes={"reference_2":"body"})
+        project=Project(self.root)
+        pid=project.create("song")
+        self.artists.attach(project,pid,self.artist)
+        config={"references":{"reference_1":"reference_1","reference_2":"reference_2"}}
+        scene={"mode":"singing","framing":"extreme close-up","image_prompt":"Stage portrait"}
+        close=resolve(project,pid,scene,config)
+        self.assertEqual(close["framing"],"extreme_closeup")
+        self.assertEqual([(e["role"],e["kind"]) for e in close["entries"]],[("reference_1","face crop")])
+        self.assertEqual(scene["image_prompt"],"Stage portrait")
+        wide=resolve(project,pid,{**scene,"framing":"wide"},config)
+        self.assertEqual([e["role"] for e in wide["entries"]],["reference_1","reference_2"])
+        band={**scene,"mode":"cinematic","performers":["guitarist"],"image_prompt":"Guitarist on ALINA's stage"}
+        self.assertEqual(resolve(project,pid,band,config)["entries"],[])
+        with self.assertRaisesRegex(ValueError,"Lead-absent"):
+            resolve(project,pid,{**band,"identity_reference_override":True,"references":{"reference_1":"reference_1"}},config)
+        self.assertIsNone(resolve(project,pid,{**scene,"identity_conditioning":"legacy"},config))
+
+    def test_graph_variants(self):
+        from music_studio.flux_graph import flux_graph
+        for count in range(5):
+            graph,bindings,node=flux_graph({"transformer":"t","encoder":"e","vae":"v"},count)
+            self.assertEqual(sum(n["class_type"]=="ReferenceLatent" for n in graph.values()),count)
+            self.assertEqual(sum(k.startswith("reference_") for k in bindings),count)
+            self.assertEqual(graph["8"]["inputs"]["steps"],4)
+            self.assertIn(node,graph)
+
 if __name__=="__main__": unittest.main()
