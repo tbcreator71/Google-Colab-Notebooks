@@ -37,3 +37,6 @@ Enrolled facial crops for close-ups, body references for wider shots, zero-refer
 
 ## v0.6.4 — M3 advisory assessment
 CPU evaluation of existing image versions, cached evidence and history status. Automatic rejection/retries remain disabled until calibrated. Live inference not yet verified.
+
+## v0.7.0 — Multi-artist production (C1–C4 initial release)
+Reusable production templates, cast and group editor, immutable identity snapshots, text-only Gemini production proposals, whole-song structured direction, cast-aware prompt compilation and reference selection. Legacy scenes retain their existing route; a saved production and newly generated structured storyboard activate the new pipeline. Prior UI/backend CI passed. Dedicated new ensemble/duet/proposal regression tests and live browser/GPU acceptance pending. Supporting text-only cast and exact performer counts are not yet visually verified. C5/C6 remain pending.
