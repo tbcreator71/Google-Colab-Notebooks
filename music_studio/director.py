@@ -21,7 +21,7 @@ def effective_prompt(scene,kind):
     return scene.get("image_prompt" if kind=="image" else "video_prompt") or scene.get("prompt","")
 
 def revision(data):
-    return fingerprint({k:data.get(k) for k in ("id","assets","artist","scenes","visual_direction")})
+    return fingerprint({k:data.get(k) for k in ("id","assets","artist","scenes","visual_direction","production_revision")})
 
 def roles(data):
     available={k for k,v in data.get("assets",{}).items() if v["file"].lower().endswith((".png",".jpg",".jpeg",".webp"))}
