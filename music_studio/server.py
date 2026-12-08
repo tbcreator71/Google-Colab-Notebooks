@@ -1,6 +1,8 @@
 """Authenticated project API. Single-process development server."""
 import os
 import subprocess
+import time
+import re
 import secrets
 import threading
 import tempfile
@@ -45,6 +47,16 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     operation=threading.Lock()
     state={"status":"idle"}
     logs=deque(maxlen=400)
+    request_logs=deque(maxlen=200)
+    def safe_log(value):
+        value=str(value)
+        for secret in (password,gemini_key):
+            if secret: value=value.replace(secret,"[REDACTED]")
+        return re.sub(r"(?i)(authorization|x-goog-api-key|api_key|token|password)\s*[:=]\s*[^\s,;]+",r"\1=[REDACTED]",value)[:1200]
+    def record_request(request,status,detail=""):
+        route=request.url.path[:500]
+        if route.startswith("/api/") and (status>=400 or request.method!="GET"):
+            request_logs.append({"time":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),"method":request.method,"path":route,"status":status,"detail":safe_log(detail)})
     recovered=queue.recover()
     if recovered: logs.append(f"Recovered {recovered} interrupted queue items; rerun unfinished scenes to resume.")
     comfy.log=lambda message: logs.append(str(message))
@@ -91,7 +103,12 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             if origin and origin.split("://",1)[-1]!=request.headers.get("host"):
                 return Response("Cross-origin write denied",403)
             if request.headers.get("sec-fetch-site")=="cross-site": return Response("Cross-site write denied",403)
-        response=await call_next(request)
+        try:
+            response=await call_next(request)
+        except Exception as exc:
+            record_request(request,500,type(exc).__name__)
+            raise
+        record_request(request,response.status_code)
         response.headers["X-Content-Type-Options"]="nosniff"
         response.headers["Cache-Control"]="no-store"
         return response
@@ -104,12 +121,14 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     @app.exception_handler(ValueError)
     async def invalid(request,exc):
         from fastapi.responses import JSONResponse
-        return JSONResponse({"detail":str(exc)},400)
+        record_request(request,400,str(exc))
+        return JSONResponse({"detail":safe_log(exc)},400)
 
     @app.exception_handler(FileNotFoundError)
     async def missing(request,exc):
         from fastapi.responses import JSONResponse
-        return JSONResponse({"detail":"Resource not found"},404)
+        record_request(request,404,"Missing file: "+Path(exc.filename or str(exc)).name)
+        return JSONResponse({"detail":"Resource not found","endpoint":request.url.path},404)
 
     @app.get("/")
     def home():
@@ -262,7 +281,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/build")
     def build_info():
-        return {"version":"0.5.4","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
+        return {"version":"0.5.5","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
 
     @app.get("/api/director/provider")
     def director_provider():
@@ -485,6 +504,10 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         path=folder/"music_video.mp4"
         if digest(path)!=record["sha256"]: raise ValueError("Corrupt export")
         return FileResponse(path,media_type="video/mp4")
+
+    @app.get("/api/diagnostics")
+    def diagnostic_report():
+        return {"version":"0.5.5","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"logs":[safe_log(x) for x in list(logs)]}
 
     @app.get("/api/operation")
     def operation_status():
