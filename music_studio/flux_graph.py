@@ -2,8 +2,8 @@
 Four-step distilled model; explicit output size, ordered reference conditioning.
 """
 def flux_graph(models,reference_count=2):
-    if type(reference_count) is not int or not 1<=reference_count<=4:
-        raise ValueError("Reference count must be 1–4")
+    if type(reference_count) is not int or not 0<=reference_count<=4:
+        raise ValueError("Reference count must be 0–4")
     graph={}
     def add(id,cls,**inputs):
         graph[str(id)]={"class_type":cls,"inputs":inputs}
@@ -19,7 +19,7 @@ def flux_graph(models,reference_count=2):
     for index in range(reference_count):
         base=20+index*4
         image=add(base,"LoadImage",image="example.png")
-        scaled=add(base+1,"ImageScaleToTotalPixels",image=image,upscale_method="area",megapixels=1.0,resolution_steps=1)
+        scaled=add(base+1,"ImageScaleToTotalPixels",image=image,upscale_method="area",megapixels=0.75,resolution_steps=1)
         latent=add(base+2,"VAEEncode",pixels=scaled,vae=vae)
         conditioning=add(base+3,"ReferenceLatent",conditioning=conditioning,latent=latent)
         bindings["reference_"+str(index+1)]=[[str(base),"image"]]
@@ -35,4 +35,4 @@ def flux_graph(models,reference_count=2):
 
 def register_flux(registry,models,revision,reference_count=2):
     graph,bindings,node=flux_graph(models,reference_count)
-    return registry.register("flux",graph,bindings,node,{"source":"https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux2_fp8.json","revision":revision,"adaptation":"FLUX.2 Klein 4B distilled, 4 steps, guidance 1.0, chained ReferenceLatent nodes"})
+    return registry.register("flux",graph,bindings,node,{"source":"https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux2_fp8.json","revision":revision,"adaptation":"FLUX.2 Klein 4B distilled, 4 steps, guidance 1.0, chained ReferenceLatent nodes","reference_count":reference_count})
