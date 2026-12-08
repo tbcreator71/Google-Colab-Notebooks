@@ -78,3 +78,22 @@ def coverage(bible,scenes):
 
 def instructions(bible):
     return """Use the production bible as the authoritative cast and environment registry. Before composing each prompt, choose a shot that contributes to whole-song coverage. Do not put the lead singer in every scene. Instrumentalists and dancers must receive explicit visible positions and actions whenever required. Vocal activity does not require a visible singer: use cinematic mode for instrumentalist or narrative cutaways even while vocals continue. Return the usual scene fields plus shot, with exactly framing (extreme_closeup, closeup, medium, full_body, wide, detail), environment (registered ID or null), focus (visible subject IDs), visible_cast (array of objects with subject ID, presence required/optional/excluded, count integer, position text, plane foreground/midground/background, action text, visibility face/full_body/upper_body/hands/silhouette/partial), camera text, depth_of_field text, motion text, lip_sync_target (one required vocalist ID for singing, null otherwise). Use registered IDs only; do not invent people or groups. Excluded slots have count zero. Group counts must match the bible. Use wide or medium framing and adequate depth of field when several people must be visible. The image prompt describes the frozen composition; video prompt animates only visible subjects. No new performer appears solely through video motion. The performers list must describe the visible cast, not the entire roster."""
+
+
+def validate_global_plan(plan,bible,timeline,targets):
+    """Validate compact whole-song direction before requesting expensive scene prose."""
+    if not isinstance(plan,dict) or set(plan)!={"shots","visual_arc"}: raise ValueError("Invalid global direction envelope")
+    string(plan["visual_arc"],8000)
+    if not isinstance(plan["shots"],list) or len(plan["shots"])!=len(targets): raise ValueError("Global direction must cover every requested scene")
+    originals={s["id"]:s for s in timeline}
+    result={}
+    for row in plan["shots"]:
+        if not isinstance(row,dict) or set(row)!={"id","mode","section","shot"}: raise ValueError("Invalid global shot row")
+        sid=identifier(row["id"])
+        if sid not in targets or sid in result: raise ValueError("Unexpected or duplicate global shot")
+        if row["mode"] not in ("singing","cinematic"): raise ValueError("Invalid global shot mode")
+        string(row["section"],200)
+        validate_shot(row["shot"],bible,row["mode"])
+        result[sid]={**row,"start_frame":originals[sid]["start_frame"],"end_frame":originals[sid]["end_frame"]}
+    if set(result)!=set(targets): raise ValueError("Global direction omitted scenes")
+    return result
