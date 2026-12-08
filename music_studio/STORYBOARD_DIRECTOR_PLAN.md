@@ -1,6 +1,6 @@
 # Storyboard Director: implementation roadmap
 
-Status: planned, not implemented. 2026-12-08. Baseline: Studio v0.4.6, branch Music_Video_Notebooks. This document governs the next development increments; preserve existing production behavior and artist/project assets. Do not edit the other notebook branches.
+Status: M1 and M2 implemented; M3 local template route implemented. CPU suite (30 tests) passed at a21685f. v0.5.0 preview released; browser and GPU acceptance pending. Optional provider, semantic lyric alignment, robust selective replacement of legacy scenes, and M4 remain open. 2026-12-08. Baseline: Studio v0.4.6, branch Music_Video_Notebooks. This document governs the next development increments; preserve existing production behavior and artist/project assets. Do not edit the other notebook branches.
 
 ## 1. Objective and workflow
 
@@ -113,6 +113,10 @@ Each milestone commits code and tests on Music_Video_Notebooks, updates this pla
 - Analysis preserves exact frame coverage, survives silence and missing vocals, and clearly distinguishes estimated musical features from known annotations.
 - No network provider call or GPU generation occurs during bulk import. No paid API needed for external route.
 - CPU tests include schema, API/auth, persistence, invalidation, analysis and mocked provider errors. Browser tests cover import, preview, undo, selection and refresh. Actual L4 smoke test checks first singing and cinematic clips and identity/continuity qualitatively; Arabic lip-sync quality is not certified by CPU checks.
+
+## Implementation checkpoint, 2026-12-08
+
+M1: director.py, API/UI exchange, split prompt bindings, revisions and tests. M2: music_analysis.py, cached RMS/onsets, conservative autocorrelation and suggested cuts; no exact beat or chorus detection. Analysis is bounded synchronous CPU work, not yet cancellable. M3: local_director.py and opt-in concert preset, draft preview/apply and selected-shot variation. Current FLUX graph still conditions on artist references for all shots. Existing timeline replacement is deliberately disabled in automatic segmentation. Optional LLM provider not implemented. Next: preserve legacy scene values exactly during selective regeneration, add effective prompt dependency tests, then optional provider with explicit consent and bounded requests.
 
 ## 11. Scope decisions
 
