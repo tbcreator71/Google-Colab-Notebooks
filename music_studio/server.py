@@ -62,7 +62,9 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         def worker():
             try:
                 result=fn()
-                if isinstance(result,dict):
+                if kind=='director':
+                    state.update(status='complete',draft=result['cache_key'])
+                elif isinstance(result,dict):
                     statuses=[i['status'] for i in result['items']]
                     state.update(status='complete' if all(x=='complete' for x in statuses) else 'incomplete')
                 else: state.update(status='complete',export=result.parent.name)
@@ -270,6 +272,29 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                 selected=data.get("selected"),variation=data.get("variation",0),
                 consent=data.get("consent",False),send_audio=data.get("send_audio",False),send_references=data.get("send_references",False))
             return {**result,"preview":director.preview(pid,result["plan"]),
+                    "warning":"Gemini creative interpretation; verify scene timing and visual continuity."}
+
+    @app.post("/api/projects/{pid}/director/start")
+    def start_storyboard(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            if set(data)-{"selected","variation","model","consent","send_audio","send_references"}: raise ValueError("Unknown director settings")
+            if not gemini_key: raise ValueError("Configure GEMINI_API_KEY in Colab Secrets")
+            if data.get("consent") is not True: raise ValueError("Explicit Gemini consent required")
+            project.read(pid)
+            return launch(pid,"director",lambda:generate_gemini(director,pid,gemini_key,
+                model=data.get("model",DEFAULT_MODEL),selected=data.get("selected"),variation=data.get("variation",0),
+                consent=True,send_audio=data.get("send_audio",False),send_references=data.get("send_references",False),
+                cancel=queue.cancel_event,log=comfy.log))
+
+    @app.get("/api/projects/{pid}/director/drafts/{draft}")
+    def read_director_draft(pid:str,draft:str):
+        with lock:
+            project.read(pid)
+            path=project.project(pid)/"gemini-drafts"/(identifier(draft)+".json")
+            record=json.loads(path.read_text())
+            if record.get("cache_key")!=draft: raise ValueError("Invalid completed draft")
+            return {**record,"preview":director.preview(pid,record["plan"]),
                     "warning":"Gemini creative interpretation; verify scene timing and visual continuity."}
 
     @app.get("/api/projects/{pid}/director/packet")
