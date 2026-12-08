@@ -85,6 +85,8 @@ class Productions:
         sections=rows(b["sections"],SECTION,1000)
         if cast & groups: raise ValueError("Cast and group IDs must be distinct")
         snapshots={}
+        project_references={}
+        previous=self.current(pid)["artist_snapshots"] if data.get("production_revision") else {}
         for m in b["cast"]:
             for k in ("name","role","appearance","props"): string(m.get(k,""))
             if not m.get("name") or not m.get("role"): raise ValueError("Cast member requires name and role")
@@ -94,7 +96,7 @@ class Productions:
                 identifier(aid)
                 if aid not in snapshots:
                     # Preserve the already attached artist snapshot rather than silently updating it.
-                    record=data.get("artist") if data.get("artist",{}).get("id")==aid else self.artists.read(aid)
+                    record=previous.get(aid) or (data.get("artist") if data.get("artist",{}).get("id")==aid else self.artists.read(aid))
                     refs=record["references"]
                     for role,entry in refs.items(): self.artists.reference(aid,entry,role)
                     snapshot={"id":aid,"name":record["name"],"references":refs}
@@ -106,7 +108,9 @@ class Productions:
                 ids(m.get("reference_roles",[]),set(snapshots[aid]["references"]))
             else:
                 ids(m.get("reference_roles",[]),{k for k,v in data["assets"].items() if v["file"].lower().endswith((".png",".jpg",".jpeg",".webp"))})
-                for role in m.get("reference_roles",[]): self.project.asset_path(pid,role)
+                for role in m.get("reference_roles",[]):
+                    self.project.asset_path(pid,role)
+                    project_references[role]=data["assets"][role]
         for g in b["groups"]:
             for k in ("name","appearance","role"): string(g.get(k,""))
             if not g.get("name"): raise ValueError("Group name required")
@@ -135,7 +139,7 @@ class Productions:
             if not ids(rule["subjects"],cast|groups): raise ValueError("Coverage subjects required")
             string(rule["shot_type"],100)
             integer(rule["minimum"],1,1000)
-        return b,snapshots
+        return b,snapshots,project_references
 
     def current(self,pid):
         data=self.project.read(pid)
@@ -151,8 +155,8 @@ class Productions:
     def save(self,pid,bible,base_revision):
         data=self.project.read(pid)
         if base_revision!=data.get("production_revision"): raise ValueError("Production changed; reload before saving")
-        b,snapshots=self.validate(pid,bible)
-        row={"bible":b,"artist_snapshots":snapshots}
+        b,snapshots,project_references=self.validate(pid,bible)
+        row={"bible":b,"artist_snapshots":snapshots,"project_references":project_references}
         key=fingerprint(row)
         row["revision"]=key
         folder=self.project.project(pid)/"production-revisions"
