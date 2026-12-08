@@ -18,6 +18,7 @@ from .pipeline import Pipeline
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .telemetry import Telemetry
+from .native_proxy import install_native
 from .queue import Cancelled
 import json
 from collections import deque
@@ -350,6 +351,7 @@ def create_app(root,work,comfy_root,password):
     def health():
         return {"status":"ok","generation_active":queue.lock.locked(),"workflow_automation":"registered graphs required","operation_active":operation.locked()}
 
+    install_native(app,password,operation,lock)
     return app
 
 def main():
