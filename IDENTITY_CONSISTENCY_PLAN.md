@@ -48,3 +48,6 @@ Each milestone increments notebook/backend version, keeps first cell short, upda
 
 ## 7. Immediate implementation order
 Start M1: inspect LipSync detector source and weight provenance, add validated role/profile schema and CPU enrollment tests. Then M2 and M3 before enabling automatic retries. M4 depends on persistence/selection integration; M5 exposes control and validates migration. M6 is conditional.
+
+## Roadmap amendment — multi-artist production (2026-12-08)
+See [CAST_COMPOSITION_PLAN.md](CAST_COMPOSITION_PLAN.md). Implement C1–C4 cast/production bible, global shot planning, prompt compiler and reference routing before enabling automatic identity rejection. Extend M3 to multi-cast advisory evidence and composition review in C5; M4 becomes C6 reason-specific candidate recovery, M5 integrates cast controls, M6 remains conditional. Existing M1–M3 work remains foundation; no runtime changes or automatic rejection authorized by this planning amendment. C0 audit actual project evidence when available; do not invent missing generated output observations.
