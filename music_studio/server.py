@@ -17,7 +17,7 @@ from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
 from .director import Director, Conflict, revision
 from .local_director import preset
-from .gemini_director import generate as generate_gemini, DEFAULT_MODEL
+from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_models, probe_model
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .telemetry import Telemetry
@@ -262,6 +262,21 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     @app.get("/api/director/provider")
     def director_provider():
         return {"configured":bool(gemini_key),"default_model":DEFAULT_MODEL,"provider":"gemini"}
+
+    @app.get("/api/director/models")
+    def available_director_models():
+        return list_models(gemini_key)
+
+    @app.post("/api/director/probe")
+    def check_director_model(data:dict):
+        with lock:
+            ensure_idle()
+            if not gemini_key: raise ValueError("Configure GEMINI_API_KEY")
+            if data.get("consent") is not True: raise ValueError("Consent to a small API test required")
+            model=data.get("model")
+            if model not in {m["id"] for m in list_models(gemini_key)}: raise ValueError("Select an available Gemini model")
+            probe_model(gemini_key,model)
+            return {"verified":True,"model":model}
 
     @app.post("/api/projects/{pid}/director/generate")
     def generate_storyboard(pid:str,data:dict):
