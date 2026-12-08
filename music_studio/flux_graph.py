@@ -1,5 +1,5 @@
-"""FLUX.2 dev reference-conditioned API graph, adapted from the official FP8 editor template.
-Base model, no optional turbo LoRA; explicit output size, ordered reference conditioning.
+"""FLUX.2 Klein 4B distilled reference-conditioned API graph.
+Four-step distilled model; explicit output size, ordered reference conditioning.
 """
 def flux_graph(models,reference_count=2):
     if type(reference_count) is not int or not 1<=reference_count<=4:
@@ -12,7 +12,7 @@ def flux_graph(models,reference_count=2):
     clip=add(2,"CLIPLoader",clip_name=models["encoder"],type="flux2",device="default")
     vae=add(3,"VAELoader",vae_name=models["vae"])
     text=add(4,"CLIPTextEncode",clip=clip,text="")
-    conditioning=add(5,"FluxGuidance",conditioning=text,guidance=4.0)
+    conditioning=add(5,"FluxGuidance",conditioning=text,guidance=1.0)
     bindings={"prompt":[["4","text"]],"seed":[["6","noise_seed"]],
               "width":[["8","width"],["9","width"]],
               "height":[["8","height"],["9","height"]]}
@@ -25,7 +25,7 @@ def flux_graph(models,reference_count=2):
         bindings["reference_"+str(index+1)]=[[str(base),"image"]]
     noise=add(6,"RandomNoise",noise_seed=42)
     sampler=add(7,"KSamplerSelect",sampler_name="euler")
-    sigmas=add(8,"Flux2Scheduler",steps=20,width=1280,height=736)
+    sigmas=add(8,"Flux2Scheduler",steps=4,width=1280,height=736)
     empty=add(9,"EmptyFlux2LatentImage",width=1280,height=736,batch_size=1)
     guider=add(10,"BasicGuider",model=model,conditioning=conditioning)
     sampled=add(11,"SamplerCustomAdvanced",noise=noise,guider=guider,sampler=sampler,sigmas=sigmas,latent_image=empty)
@@ -35,4 +35,4 @@ def flux_graph(models,reference_count=2):
 
 def register_flux(registry,models,revision,reference_count=2):
     graph,bindings,node=flux_graph(models,reference_count)
-    return registry.register("flux",graph,bindings,node,{"source":"https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux2_fp8.json","revision":revision,"adaptation":"base FLUX.2 FP8, explicit output geometry, chained ReferenceLatent nodes, no turbo LoRA"})
+    return registry.register("flux",graph,bindings,node,{"source":"https://github.com/Comfy-Org/workflow_templates/blob/main/templates/image_flux2_fp8.json","revision":revision,"adaptation":"FLUX.2 Klein 4B distilled, 4 steps, guidance 1.0, chained ReferenceLatent nodes"})
