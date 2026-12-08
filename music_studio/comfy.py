@@ -75,6 +75,8 @@ class Comfy:
                                 raise ValueError(f"Node {key}.{field}: staged input missing: {value}")
                             if not path.stat().st_size:
                                 raise ValueError(f"Node {key}.{field}: staged input empty: {value}")
+                            if value not in expected:
+                                self.log(f"Node {key}.{field}: staged file verified but omitted from ComfyUI choice list: {value}")
                             continue
                     if value not in expected: raise ValueError(f"Node {key}.{field}: unavailable choice {value!r}")
 
