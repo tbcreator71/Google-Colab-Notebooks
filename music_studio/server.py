@@ -16,7 +16,8 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
 from .director import Director, Conflict, revision
-from .local_director import build_plan, preset, VERSION as LOCAL_DIRECTOR_VERSION
+from .local_director import preset
+from .gemini_director import generate as generate_gemini, DEFAULT_MODEL
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .telemetry import Telemetry
@@ -25,8 +26,9 @@ from .queue import Cancelled
 import json
 from collections import deque
 
-def create_app(root,work,comfy_root,password):
+def create_app(root,work,comfy_root,password,gemini_key=None):
     if len(password)<16: raise ValueError("Require a password of at least 16 characters")
+    gemini_key=gemini_key if gemini_key is not None else os.environ.get("GEMINI_API_KEY","")
     project=Project(root)
     director=Director(project)
     artists=Artists(root)
@@ -255,19 +257,20 @@ def create_app(root,work,comfy_root,password):
     def director_preset(name:str):
         return preset(name)
 
+    @app.get("/api/director/provider")
+    def director_provider():
+        return {"configured":bool(gemini_key),"default_model":DEFAULT_MODEL,"provider":"gemini"}
+
     @app.post("/api/projects/{pid}/director/generate")
     def generate_storyboard(pid:str,data:dict):
         with lock:
             ensure_idle()
-            if set(data)-{"selected","variation"}: raise ValueError("Unknown director settings")
-            current=project.read(pid)
-            packet=director.packet(pid)
-            artist=current.get("artist",{}).get("name","the lead performer")
-            selected=data.get("selected")
-            plan=build_plan(packet,artist,selected,data.get("variation",0))
-            preview=director.preview(pid,plan)
-            return {"plan":plan,"preview":preview,"method":LOCAL_DIRECTOR_VERSION,
-                    "warning":"Local template director; no semantic lyric analysis or verified chorus timing."}
+            if set(data)-{"selected","variation","model","consent","send_audio"}: raise ValueError("Unknown director settings")
+            result=generate_gemini(director,pid,gemini_key,model=data.get("model",DEFAULT_MODEL),
+                selected=data.get("selected"),variation=data.get("variation",0),
+                consent=data.get("consent",False),send_audio=data.get("send_audio",False))
+            return {**result,"preview":director.preview(pid,result["plan"]),
+                    "warning":"Gemini creative interpretation; verify scene timing and visual continuity."}
 
     @app.get("/api/projects/{pid}/director/packet")
     def planning_packet(pid:str):
