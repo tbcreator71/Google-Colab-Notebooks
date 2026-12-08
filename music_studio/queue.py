@@ -20,6 +20,29 @@ class GenerationQueue:
         p=self.path(pid,kind)
         return json.loads(p.read_text()) if p.exists() else {"items":[]}
 
+    def recover(self):
+        """Reconcile interrupted queue manifests at startup without launching GPU work."""
+        recovered=0
+        for manifest in self.project.root.glob("*/queue-*.json"):
+            pid=manifest.parent.name
+            kind=manifest.stem.removeprefix("queue-")
+            if kind not in ("image","video") or not (manifest.parent/"project.json").is_file(): continue
+            state=self.read(pid,kind)
+            changed=False
+            for item in state["items"]:
+                if item["status"] not in ("running","pending"): continue
+                # A crash can happen after the result commit but before the queue update.
+                existing=self.project.reusable(pid,item["scene"],kind,item["inputs"])
+                if existing:
+                    item.update(status="complete",version=existing[0]["version"],reused=True)
+                else:
+                    item.update(status="interrupted",error="Runtime stopped before completion; rerun to resume")
+                item["finished"]=time.time()
+                changed=True
+                recovered+=1
+            if changed: atomic_json(manifest,state)
+        return recovered
+
     def cancel(self):
         self.cancel_event.set()
 
