@@ -41,7 +41,7 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(response.status_code,404)
         self.assertEqual(response.json()["endpoint"],missing)
         report=self.get("/api/diagnostics")
-        self.assertEqual(report["version"],"0.5.5")
+        self.assertEqual(report["version"],self.get("/api/build")["version"])
         self.assertTrue(any(r["path"]==missing and r["status"]==404 for r in report["requests"]))
         self.assertNotIn("test-password-123456",str(report))
         self.assertEqual(self.client.get("/api/diagnostics").status_code,401)
