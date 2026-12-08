@@ -16,6 +16,7 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
 from .director import Director, Conflict, revision
+from .local_director import build_plan, preset, VERSION as LOCAL_DIRECTOR_VERSION
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .telemetry import Telemetry
@@ -249,6 +250,24 @@ def create_app(root,work,comfy_root,password):
         with lock:
             ensure_idle()
             return director.apply_analysis(pid,data)
+
+    @app.get("/api/director/presets/{name}")
+    def director_preset(name:str):
+        return preset(name)
+
+    @app.post("/api/projects/{pid}/director/generate")
+    def generate_storyboard(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            if set(data)-{"selected","variation"}: raise ValueError("Unknown director settings")
+            current=project.read(pid)
+            packet=director.packet(pid)
+            artist=current.get("artist",{}).get("name","the lead performer")
+            selected=data.get("selected")
+            plan=build_plan(packet,artist,selected,data.get("variation",0))
+            preview=director.preview(pid,plan)
+            return {"plan":plan,"preview":preview,"method":LOCAL_DIRECTOR_VERSION,
+                    "warning":"Local template director; no semantic lyric analysis or verified chorus timing."}
 
     @app.get("/api/projects/{pid}/director/packet")
     def planning_packet(pid:str):
