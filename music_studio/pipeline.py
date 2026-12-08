@@ -87,7 +87,8 @@ class Pipeline:
             def run(job,cancel):
                 if cancel.is_set(): raise Cancelled()
                 return self.workflows.comfy.generate(job["graph"],cancel,job["node"],kind)
-            if not self.queue.cancel_event.is_set(): self.workflows.comfy.unload()
+            # ComfyUI manages its own model residency. Avoid evicting warm weights on every batch.
+            if not self.workflows.comfy.idle(): raise RuntimeError("ComfyUI must be idle before generation")
             return self.queue.run(pid,kind,jobs,run,force,reset_cancel=False)
 
     def export(self,pid,config,height):
