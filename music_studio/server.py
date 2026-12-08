@@ -17,6 +17,7 @@ from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
+from .telemetry import Telemetry
 from .queue import Cancelled
 import json
 from collections import deque
@@ -26,6 +27,7 @@ def create_app(root,work,comfy_root,password):
     project=Project(root)
     artists=Artists(root)
     work=Path(work); work.mkdir(parents=True,exist_ok=True)
+    telemetry=Telemetry(work)
     queue=GenerationQueue(project)
     comfy=Comfy(comfy_root)
     workflows=Workflows(Path(root)/"_workflows",comfy)
@@ -337,6 +339,10 @@ def create_app(root,work,comfy_root,password):
     @app.get("/api/operation")
     def operation_status():
         return {**state,"logs":list(logs)}
+
+    @app.get("/api/telemetry")
+    def hardware():
+        return telemetry.read()
 
     @app.get("/api/health")
     def health():
