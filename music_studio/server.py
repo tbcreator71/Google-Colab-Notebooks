@@ -15,7 +15,7 @@ from .comfy import Comfy
 from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
-from .audio_tools import waveform, separate
+from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .queue import Cancelled
 import json
@@ -191,6 +191,21 @@ def create_app(root,work,comfy_root,password):
         with lock:
             project.asset_path(pid,"master")
             return launch(pid,"vocals",lambda:separate(project,pid,work,queue.cancel_event,comfy.log,data.get("force") is True))
+
+    @app.post("/api/projects/{pid}/suggest-modes")
+    def classify_scenes(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            current=project.read(pid)
+            if not current["scenes"]: raise ValueError("Create timeline first")
+            if "vocals" not in current["assets"]: raise ValueError("Upload or extract isolated vocals first")
+            result=suggest_modes(project.asset_path(pid,"master"),project.asset_path(pid,"vocals"),current["scenes"],float(data.get("threshold_db",-35)),float(data.get("min_activity",.25)))
+            if data.get("apply") is True:
+                suggestions={r["scene"]:r["suggested_mode"] for r in result["scenes"]}
+                for scene in current["scenes"]:
+                    if scene["mode"]=="unclassified": scene["mode"]=suggestions[scene["id"]]
+                project.save_scenes(pid,current["scenes"])
+            return result
 
     @app.post("/api/projects/{pid}/timeline")
     def timeline(pid:str,data:dict):
