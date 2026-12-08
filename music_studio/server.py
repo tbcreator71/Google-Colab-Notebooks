@@ -38,6 +38,8 @@ def create_app(root,work,comfy_root,password):
     operation=threading.Lock()
     state={"status":"idle"}
     logs=deque(maxlen=400)
+    recovered=queue.recover()
+    if recovered: logs.append(f"Recovered {recovered} interrupted queue items; rerun unfinished scenes to resume.")
     comfy.log=lambda message: logs.append(str(message))
 
     def config(pid):
