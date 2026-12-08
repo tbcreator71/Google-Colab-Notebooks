@@ -15,7 +15,7 @@ class Pipeline:
         self.work=Path(work)
 
     def plan(self,pid,scene,kind,config,tmp):
-        if self.queue.cancel_event.is_set(): raise Cancelled()
+        if self.queue.lock.locked() and self.queue.cancel_event.is_set(): raise Cancelled()
         if kind=="video" and scene["mode"] not in ("singing","cinematic"): raise ValueError("Classify scene "+scene["id"]+" first")
         mode="flux" if kind=="image" else {"singing":"a2v","cinematic":"i2v"}[scene["mode"]]
         if mode not in config: raise ValueError("Missing registered workflow: "+mode)
@@ -73,7 +73,11 @@ class Pipeline:
             if not selected or not set(selected).issubset({s["id"] for s in scenes}): raise ValueError("Unknown scene selection")
             scenes=[s for s in scenes if s["id"] in selected]
         if not config.get("model_inventory"): raise ValueError("Record installed model inventory")
-        return [self.plan(pid,s,kind,config,tmp) for s in scenes]
+        jobs=[]
+        for scene in scenes:
+            if self.queue.cancel_event.is_set(): raise Cancelled()
+            jobs.append(self.plan(pid,scene,kind,config,tmp))
+        return jobs
 
     def generate(self,pid,kind,config,selected=None,force=False):
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
@@ -88,4 +92,4 @@ class Pipeline:
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
             jobs=self.jobs(pid,"video",config,tmp)
             if self.queue.cancel_event.is_set(): raise Cancelled()
-            return self.project.export(pid,{j["scene"]:j["inputs"] for j in jobs},self.work,height)
+            return self.project.export(pid,{j["scene"]:j["inputs"] for j in jobs},self.work,height,cancel=self.queue.cancel_event,log=self.workflows.comfy.log)
