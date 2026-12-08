@@ -92,6 +92,32 @@ class DirectorTests(unittest.TestCase):
         self.assertEqual(effective_prompt(result[0],"video"),"Keep me")
         self.assertEqual(result[1]["video_prompt"],"Slow camera movement")
 
+    def test_local_generation_and_selective_regeneration(self):
+        brief=self.get("/api/director/presets/concert")
+        self.post(self.base+"/creative-brief",brief)
+        draft=self.post(self.base+"/director/generate",{"variation":0})
+        self.assertIn("template",draft["warning"])
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+        scenes=self.post(self.base+"/director/import-apply",draft["plan"])["scenes"]
+        self.assertTrue(all("burgundy" in s["image_prompt"] for s in scenes))
+        self.assertTrue(all(s["mode"]=="cinematic" for s in scenes))
+        new=self.post(self.base+"/director/generate",{"selected":[scenes[1]["id"]],"variation":1})
+        self.assertEqual(new["preview"]["changed"],[scenes[1]["id"]])
+        updated=self.post(self.base+"/director/import-apply",new["plan"])["scenes"]
+        self.assertEqual(updated[0],scenes[0])
+        self.assertNotEqual(updated[1]["image_prompt"],scenes[1]["image_prompt"])
+        updated[0]["locked"]=True
+        self.post(self.base+"/timeline",{"scenes":updated})
+        locked=self.post(self.base+"/director/generate",{"variation":2})
+        self.assertEqual(locked["preview"]["scenes"][0],updated[0])
+
+    def test_local_invalid_requests(self):
+        self.post(self.base+"/director/generate",{},400)
+        self.post(self.base+"/creative-brief",{"concept":"Concert"})
+        for settings in ({"variation":-1},{"variation":True},{"selected":["unknown"]},{"selected":[]},{"unexpected":1}):
+            self.post(self.base+"/director/generate",settings,400)
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+
     def test_auth(self):
         self.assertEqual(self.client.get(self.base+"/director/packet").status_code,401)
         self.assertEqual(self.client.post(self.base+"/director/import-apply",json={}).status_code,401)
