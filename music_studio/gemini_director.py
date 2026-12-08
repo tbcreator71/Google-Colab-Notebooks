@@ -15,9 +15,9 @@ from .director import HEADER_FIELDS, SCENE_FIELDS, roles, effective_prompt
 from .artists import Artists
 from .queue import Cancelled
 from .store import atomic_json, fingerprint, digest
-from .shot_contract import validate_shot, coverage
+from .shot_contract import validate_shot, coverage, validate_global_plan
 
-CAST_VERSION="gemini-cast-director-v1"
+CAST_VERSION="gemini-cast-director-v2"
 
 VERSION="gemini-director-v4"
 BATCH_SIZE=24
@@ -208,6 +208,39 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
     folder.mkdir(exist_ok=True)
     generated={}
     usage={}
+    global_rows={}
+    global_plan=None
+    if schema2:
+        check_cancel()
+        global_path=folder/(cache_key+"-global.json")
+        if global_path.is_file():
+            saved=json.loads(global_path.read_text())
+            global_plan=saved["plan"]
+            global_usage=saved["usage"]
+            log("Reusing validated whole-song direction")
+        else:
+            log("Gemini whole-song shot direction: planning cast coverage before prompt generation")
+            global_instruction="Plan the complete visual arc before writing any image prompts. Ignore the storyboard response envelope for this planning pass only. Return exactly {visual_arc: string, shots: array}. Each shot row has exactly id, mode, section, shot. The shot object follows the structured contract described above. Include exactly these unlocked target IDs: "+json.dumps([s["id"] for s in timeline if s["id"] in targets])+". Existing non-target scenes are retained; account for their coverage without rewriting them. Distribute requested cast across appropriate musical sections and vary shot scale. Do not invent timing evidence."
+            global_payload={"contents":[{"role":"user","parts":[{"text":parts[0]["text"]+" "+global_instruction}]+parts[1:]}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":32768}}
+            if len(json.dumps(global_payload).encode())>MAX_BYTES: raise ValueError("Global direction request exceeds inline size limit")
+            response=request_with_retry(requests.post,BASE+model+":generateContent",headers={"x-goog-api-key":key},json=global_payload,timeout=(10,180),allow_redirects=False,cancel=cancel,log=log)
+            if response.status_code!=200: raise ValueError(provider_error(response,model))
+            try:
+                body=response.json()
+                candidate=body["candidates"][0]
+                if candidate.get("finishReason")!="STOP": raise ValueError("Incomplete global direction")
+                global_plan=json.loads("".join(p.get("text","") for p in candidate["content"]["parts"] if not p.get("thought")))
+                global_usage=body.get("usageMetadata",{})
+            except (KeyError,IndexError,TypeError,ValueError):
+                raise ValueError("Gemini did not return complete whole-song direction") from None
+        global_rows=validate_global_plan(global_plan,bible,timeline,targets)
+        atomic_json(global_path,{"plan":global_plan,"usage":global_usage})
+        for k,v in global_usage.items():
+            if type(v) is int: usage[k]=v
+        current=[v for sid,v in preserved.items() if next(s for s in timeline if s["id"]==sid).get("production_revision")==packet["production_revision"]]
+        deficits=coverage(bible,current+list(global_rows.values()))
+        log(f"Whole-song direction saved: {len(global_rows)} shots, {sum(r['deficit'] for r in deficits)} unmet coverage targets")
+        check_cancel()
     ordered=[s["id"] for s in timeline if s["id"] in targets]
     batch_size=12 if schema2 else BATCH_SIZE
     for offset in range(0,len(ordered),batch_size):
@@ -225,7 +258,8 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             instruction=" Return the same JSON envelope, but scenes must contain only these target IDs: "+json.dumps(batch)+". Keep boundaries unchanged. Maintain continuity with prior generated shots: "+json.dumps(list(generated.values())[-4:],ensure_ascii=False)
             if schema2:
                 existing=[v for sid,v in preserved.items() if not next(s for s in timeline if s["id"]==sid).get("locked") or next(s for s in timeline if s["id"]==sid).get("production_revision")==packet["production_revision"]]
-                instruction+=" Remaining global coverage requirements (planned shots, not actual image verification): "+json.dumps(coverage(bible,existing+list(generated.values())),ensure_ascii=False)+" Prioritize unmet requirements in suitable remaining scenes, respecting music sections and framing. Do not put unrelated performers into a close-up just to meet coverage."
+                instruction+=" Authoritative shot contracts for this batch (copy mode, section and shot exactly; expand prose only): "+json.dumps([global_rows[sid] for sid in batch],ensure_ascii=False)+" Visual arc: "+global_plan["visual_arc"]
+                instruction+=" Remaining global coverage requirements (planned shots, not actual image verification): "+json.dumps(coverage(bible,existing+list(generated.values())),ensure_ascii=False)+" Report deficits for later review; do not alter authoritative shot contracts in this prose pass."
             batch_parts=[{"text":parts[0]["text"]+instruction}]+parts[1:]
             payload={"contents":[{"role":"user","parts":batch_parts}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":32768}}
             if len(json.dumps(payload).encode())>MAX_BYTES: raise ValueError("Gemini request exceeds inline size limit")
@@ -256,7 +290,9 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             original=next(s for s in timeline if s["id"]==row["id"])
             if any(row[k]!=original[k] or type(row[k]) is not int for k in ("start_frame","end_frame")):
                 raise ValueError("Gemini changed scene boundaries")
-            if schema2: validate_shot(row["shot"],bible,row["mode"])
+            if schema2:
+                validate_shot(row["shot"],bible,row["mode"])
+                if any(row[k]!=global_rows[row["id"]][k] for k in ("mode","section","shot")): raise ValueError("Gemini prose pass changed an authoritative shot contract: "+row["id"])
             rows[row["id"]]=row
         if set(rows)!=set(batch): raise ValueError("Gemini omitted target scenes")
         # Validate each batch against a full temporary envelope using safe placeholders for future shots.
@@ -279,6 +315,7 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
     director.validate(pid,plan)
     record={"plan":plan,"method":method,"model":model,"cache_key":cache_key,"audio_sent":send_audio,"reference_roles_sent":[role for role,_,_ in refs],"usage":usage}
     if schema2:
+        record["global_direction"]=global_plan
         record["coverage"]=director.preview(pid,plan)["coverage"]
         deficits=sum(r["deficit"] for r in record["coverage"])
         log(f"Global planned coverage: {deficits} outstanding requested shots; review before generation.")
