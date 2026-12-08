@@ -180,6 +180,38 @@ class DirectorTests(unittest.TestCase):
             self.post(self.base+"/director/generate",{"consent":True,"selected":[initial[1]["id"]]},400)
         self.assertEqual(self.get(self.base)["scenes"],initial)
 
+    def test_gemini_batch_resume_after_quota(self):
+        plan=self.plan()
+        def response_for(row,tokens):
+            part={**plan,"scenes":[row]}
+            response=Mock(status_code=200)
+            response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(part)}]}}],"usageMetadata":{"totalTokenCount":tokens}}
+            return response
+        first=response_for(plan["scenes"][0],100)
+        second=response_for(plan["scenes"][1],200)
+        with patch("music_studio.gemini_director.BATCH_SIZE",1):
+            with patch("music_studio.gemini_director.requests.post",side_effect=[first,Mock(status_code=429)]) as call:
+                self.post(self.base+"/director/generate",{"consent":True},400)
+                self.assertEqual(call.call_count,2)
+            self.assertEqual(self.get(self.base)["scenes"],self.original)
+            with patch("music_studio.gemini_director.requests.post",return_value=second) as call:
+                draft=self.post(self.base+"/director/generate",{"consent":True})
+                self.assertEqual(call.call_count,1)
+                self.assertIn(plan["scenes"][1]["id"],call.call_args.kwargs["json"]["contents"][0]["parts"][0]["text"])
+                self.assertEqual(draft["plan"],plan)
+                self.assertEqual(draft["usage"]["totalTokenCount"],300)
+                self.post(self.base+"/director/generate",{"consent":True})
+                self.assertEqual(call.call_count,1)
+
+    def test_gemini_rejects_bad_batch_boundary(self):
+        plan=self.plan()
+        plan["scenes"][0]["end_frame"]-=1
+        response=Mock(status_code=200)
+        response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(plan)}]}}]}
+        with patch("music_studio.gemini_director.requests.post",return_value=response):
+            self.post(self.base+"/director/generate",{"consent":True},400)
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+
     def test_auth(self):
         self.assertEqual(self.client.get(self.base+"/director/packet").status_code,401)
         self.assertEqual(self.client.post(self.base+"/director/import-apply",json={}).status_code,401)
