@@ -84,5 +84,7 @@ class Artists:
         for role,entry in record["references"].items(): self.reference(artist,entry,role)
         data=project.read(pid)
         data["artist"]={"id":artist,"name":record["name"],"references":record["references"]}
+        if record.get("identity_profile"):
+            data["artist"]["identity_profile"]=record["identity_profile"]
         atomic_json(project.project(pid)/"project.json",data)
         return data["artist"]
