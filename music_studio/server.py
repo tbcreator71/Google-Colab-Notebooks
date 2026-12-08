@@ -416,7 +416,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/build")
     def build_info():
-        return {"version":"0.7.0","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
+        return {"version":"0.7.1","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
 
     @app.get("/api/director/provider")
     def director_provider():
@@ -680,7 +680,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
 
     @app.get("/api/diagnostics")
     def diagnostic_report():
-        return {"version":"0.7.0","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"comfy_process_tail":comfy_log_tail(),"logs":[safe_log(x) for x in list(logs)]}
+        return {"version":"0.7.1","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown"),"operation":{k:safe_log(v) if isinstance(v,str) else v for k,v in state.copy().items()},"requests":list(request_logs),"comfy_process_tail":comfy_log_tail(),"logs":[safe_log(x) for x in list(logs)]}
 
     @app.get("/api/comfy-progress")
     def comfy_progress():
