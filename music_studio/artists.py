@@ -48,23 +48,40 @@ class Artists:
             shutil.copyfile(source,partial)
             if digest(partial)!=checksum: raise IOError("Reference copy mismatch")
             partial.replace(target)
+        if not target.is_file() or digest(target)!=checksum:
+            raise IOError("Artist reference destination verification failed for "+role+"; retry upload")
         entry={"file":name,"sha256":checksum}
         record["references"][role]=entry
         atomic_json(self.folder(artist)/"artist.json",record)
         return entry
 
-    def reference(self,artist,entry):
+    def reference(self,artist,entry,role="unknown"):
         name=entry["file"]
         if Path(name).name!=name: raise ValueError("Invalid reference filename")
         path=self.folder(artist)/"references"/name
-        if digest(path)!=entry["sha256"]: raise IOError("Corrupt artist reference")
+        try:
+            actual=digest(path)
+        except OSError as exc:
+            raise ValueError(f"Artist reference {role} missing or unreadable; re-upload the original image and refresh project identity. Expected {entry['sha256'][:12]}") from exc
+        if actual!=entry["sha256"]:
+            raise ValueError(f"Artist reference {role} checksum mismatch (expected {entry['sha256'][:12]}, actual {actual[:12]}); re-upload image and refresh project identity")
         return path
+
+    def status(self,artist,references):
+        rows=[]
+        for role,entry in references.items():
+            try:
+                self.reference(artist,entry,role)
+                rows.append({"role":role,"sha256":entry["sha256"],"valid":True})
+            except (ValueError,OSError) as exc:
+                rows.append({"role":role,"sha256":entry["sha256"],"valid":False,"error":str(exc)})
+        return rows
 
     def attach(self,project,pid,artist):
         # Snapshot the identity; later artist edits must not silently change existing projects.
         record=self.read(artist)
         if not record["references"]: raise ValueError("Artist has no references")
-        for entry in record["references"].values(): self.reference(artist,entry)
+        for role,entry in record["references"].items(): self.reference(artist,entry,role)
         data=project.read(pid)
         data["artist"]={"id":artist,"name":record["name"],"references":record["references"]}
         atomic_json(project.project(pid)/"project.json",data)
