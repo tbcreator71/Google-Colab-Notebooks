@@ -10,7 +10,7 @@
 <div class="step"><h3>4A. Creative direction and lyrics</h3><label>Creative preset <select id="directorPreset"><option value="custom">Custom</option><option value="concert">Arena-rock concert (رغم الفراق)</option></select></label><button id="loadPreset">Load preset</button><div id="briefFields"></div><button id="saveBrief">Save creative brief</button></div>
 <div class="step"><h3>4A+. Production cast and composition</h3>
 <p>Choose a reusable template, add cast and groups, and save the production before generating the storyboard. Existing media and locked scenes are retained.</p>
-<label>Template <select id="productionTemplate"><option value="custom">Custom</option><option value="solo">Solo artist</option><option value="duet">Duet</option><option value="ensemble">Ensemble performance</option><option value="narrative">Narrative</option></select></label><button id="loadProductionTemplate">Load template</button>
+<label>Template <select id="productionTemplate"><option value="custom">Custom</option><option value="solo">Solo artist</option><option value="duet">Duet</option><option value="ensemble">Ensemble performance</option><option value="narrative">Narrative</option></select></label><button id="loadProductionTemplate">Load template</button><button id="proposeProduction">Propose cast and production with Gemini</button><button id="cancelProduction" disabled>Cancel proposal</button><p id="proposalStatus"></p>
 <p id="productionStatus"></p><div id="productionCast"></div><button id="addCastMember">Add cast member</button><div id="productionGroups"></div><button id="addCastGroup">Add group</button>
 <details><summary>Looks, environments, coverage and advanced production settings</summary><textarea id="productionJson" style="min-height:240px"></textarea><button id="applyProductionJson">Apply JSON to editor</button></details>
 <button id="saveProduction">Save production</button><button id="inspectProductionPrompts">Inspect compiled scene prompts</button><pre id="productionPrompts"></pre></div>
@@ -106,7 +106,7 @@ action("loadPreset",async()=>{
  resetDirectorPreview();msg("Preset loaded into the editor; save or generate to persist")
 });
 let geminiConfigured=false, geminiStarting=false, directorRunning=false, seenDirectorDraft="";
-function directorButtons(){for(const id of ["generateStoryboard","regenerateStoryboard"])$(id).disabled=!geminiConfigured||geminiStarting||directorRunning;$("cancelDirector").disabled=!directorRunning}
+function directorButtons(){ $("proposeProduction").disabled=!geminiConfigured||geminiStarting||directorRunning||proposalRunning||proposalStarting; $("cancelProduction").disabled=!proposalRunning;for(const id of ["generateStoryboard","regenerateStoryboard"])$(id).disabled=!geminiConfigured||geminiStarting||directorRunning||proposalRunning||proposalStarting;$("cancelDirector").disabled=!directorRunning}
 async function loadGeminiProvider(){
  geminiConfigured=false;directorButtons();$("geminiModel").disabled=true;$("refreshGeminiModels").disabled=true;$("geminiStatus").textContent="Loading available models from Google...";
  try{
@@ -180,10 +180,11 @@ action("recoverDirector",async()=>{
  await retrieveDirectorDraft(result[0].cache_key);
 });
 async function updateDirectorOperation(s){
+ await updateProductionOperation(s);
  directorRunning=s.kind==="director"&&s.status==="running";
  directorButtons();
  if(s.kind!=="director"||s.project!==pid)return;
- const recent=[...s.logs].reverse().find(x=>x.startsWith("Gemini batch")||x.startsWith("Gemini checkpoint"));
+ const recent=[...s.logs].reverse().find(x=>x.startsWith("Gemini batch")||x.startsWith("Gemini checkpoint")||x.startsWith("Gemini whole-song")||x.startsWith("Whole-song direction"));
  if(s.status==="running")$("geminiProgress").textContent=recent||"Preparing Gemini request...";
  if(s.status==="failed"||s.status==="cancelled")$("geminiProgress").textContent=s.status+": "+(s.error||"Completed batches retained. Retry identical settings to resume.");
  if(s.status==="complete"&&s.draft&&seenDirectorDraft!==pid+":"+s.draft){
@@ -198,7 +199,7 @@ $("directorJson").oninput=resetDirectorPreview;
 $("directorFile").onchange=async()=>{try{const f=$("directorFile").files[0];if(!f)return;if(f.size>16*1024*1024)throw Error("Storyboard exceeds 16 MiB");$("directorJson").value=await f.text();resetDirectorPreview()}catch(e){msg(e.message)}};
 function showDirectorPreview(result,raw,warning=""){
  previewText=raw;$("directorApply").disabled=false;
- $("directorDiff").textContent=(warning?warning+"\n\n":"")+result.scene_count+" scenes; "+result.singing+" singing, "+result.cinematic+" cinematic. Changed: "+result.changed.join(", ")+". Locked: "+result.locked.join(", ")+"\n\n"+result.scenes.map(s=>s.id+" · "+s.mode+" · "+(s.image_prompt||s.prompt)+"\nMotion: "+(s.video_prompt||s.prompt)).join("\n\n")
+ $("directorDiff").textContent=(warning?warning+"\n\n":"")+result.scene_count+" scenes; "+result.singing+" singing, "+result.cinematic+" cinematic. Changed: "+result.changed.join(", ")+". Locked: "+result.locked.join(", ")+"\n\n"+(result.coverage?result.coverage.map(r=>"Coverage "+r.rule.subjects.join(", ")+" · "+r.rule.shot_type+" · missing "+r.deficit).join("\n")+"\n\n":"")+result.scenes.map(s=>s.id+" · "+s.mode+" · "+(s.image_prompt||s.prompt)+"\nMotion: "+(s.video_prompt||s.prompt)).join("\n\n")
 }
 action("directorPreview",async()=>{
  resetDirectorPreview();const current=pid,raw=$("directorJson").value;
@@ -211,7 +212,7 @@ action("directorApply",async()=>{if(previewText!==$("directorJson").value)throw 
 action("directorRestore",async()=>{const v=$("directorRevisions").value;if(!v)throw Error("No saved revision");if(!confirm("Restore this storyboard? Generated media will be retained."))return;await api(base()+"/director/restore",{version:v,base_revision:restoreRevision});resetDirectorPreview();await load(pid);msg("Storyboard restored")});
 action("selectAll",()=>document.querySelectorAll(".pick").forEach(x=>x.checked=true));
 action("selectNone",()=>document.querySelectorAll(".pick").forEach(x=>x.checked=false));
-let productionDraft=null,productionRevision=null,productionBaseline="",productionProject=null;
+let seenProductionProposal="",proposalRunning=false,proposalStarting=false,productionDraft=null,productionRevision=null,productionBaseline="",productionProject=null;
 function productionDirty(){return !!productionDraft&&(JSON.stringify(productionDraft)!==productionBaseline||$("productionJson").value!==JSON.stringify(productionDraft,null,2))}
 function productionText(){ $("productionJson").value=JSON.stringify(productionDraft,null,2); }
 function productionField(parent,row,key,label,type="text"){
@@ -254,6 +255,41 @@ async function loadProduction(){
  $("productionStatus").textContent=productionRevision?"Saved production "+productionRevision.slice(0,12):"Legacy mode. Save a production to activate structured cast direction.";
  $("productionPrompts").textContent="";renderProduction();
 }
+async function updateProductionOperation(s){
+ proposalRunning=s.kind==="production"&&s.status==="running";
+ if(s.kind!=="production"||s.project!==pid)return;
+ const status=$("proposalStatus");
+ if(proposalRunning)status.textContent="Gemini is preparing a text-only production proposal.";
+ else if(s.status==="failed"||s.status==="cancelled")status.textContent=s.status+": "+(s.error||"Proposal cancelled.");
+ else if(s.status==="complete"&&s.proposal&&seenProductionProposal!==pid+":"+s.proposal){
+ const current=pid;
+ if(productionDirty()){status.textContent="Proposal saved. Save or discard unsaved edits, then the proposal can be recovered automatically if the production revision is unchanged.";return}
+ try{
+ const result=await api(base()+"/production/proposals/"+encodeURIComponent(s.proposal));
+ if(pid!==current)return;
+ productionDraft=result.bible;renderProduction();
+ seenProductionProposal=current+":"+s.proposal;
+ status.textContent="Proposal ready for review. Save production to apply; current project is unchanged.";
+ }catch(e){status.textContent=e.message;seenProductionProposal=current+":"+s.proposal}
+ }
+}
+action("proposeProduction",async()=>{
+ if(!pid)throw Error("Choose a project");
+ if(productionDirty())throw Error("Save or discard production edits before proposing.");
+ const current=pid,model=$("geminiModel").value;
+ if(!/^gemini-[a-zA-Z0-9.-]{1,80}$/.test(model))throw Error("Choose a Gemini model in step 4C");
+ if(!confirm("Send the creative brief (excluding lyrics), current cast metadata and scene timing to Google Gemini? No audio or reference images will be sent. API charges may apply."))return;
+ proposalStarting=true;directorButtons();
+ try{
+ await api("/api/director/probe",{model,consent:true});
+ if(pid!==current)return;
+ seenProductionProposal="";
+ const result=await api(base()+"/production/propose",{model,consent:true,brief:readBrief()});
+ proposalRunning=result.status==="running";
+ $("proposalStatus").textContent="Proposal requested.";
+ }finally{proposalStarting=false;directorButtons()}
+});
+action("cancelProduction",async()=>{await api("/api/cancel",{});msg("Cancellation requested")});
 function parseProduction(){
  const b=JSON.parse($("productionJson").value);
  for(const key of ["cast","groups","looks","environments","sections","coverage"])if(!Array.isArray(b[key]))throw Error("Invalid production collection: "+key);
