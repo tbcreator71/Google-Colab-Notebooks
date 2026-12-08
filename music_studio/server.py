@@ -20,7 +20,7 @@ from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
 from .director import Director, Conflict, revision
 from .local_director import preset
-from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_models, probe_model
+from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_models, probe_model, recover_shot_checkpoints
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .production import Productions
@@ -460,6 +460,18 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                 model=data.get("model",DEFAULT_MODEL),selected=data.get("selected"),variation=data.get("variation",0),
                 consent=True,send_audio=data.get("send_audio",False),send_references=data.get("send_references",False),
                 cancel=queue.cancel_event,log=comfy.log))
+
+    @app.get("/api/projects/{pid}/director/checkpoints")
+    def list_checkpoints(pid:str):
+        with lock:
+            ensure_idle()
+            return recover_shot_checkpoints(director,pid)
+
+    @app.get("/api/projects/{pid}/director/checkpoints/{key}")
+    def recover_checkpoint(pid:str,key:str):
+        with lock:
+            ensure_idle()
+            return recover_shot_checkpoints(director,pid,identifier(key))
 
     @app.get("/api/projects/{pid}/director/drafts")
     def list_director_drafts(pid:str):
