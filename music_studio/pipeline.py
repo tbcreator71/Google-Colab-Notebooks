@@ -8,6 +8,7 @@ from .queue import Cancelled
 from .artists import Artists
 from .director import effective_prompt
 from .identity_policy import resolve as resolve_identity
+from .prompt_compiler import resolve_production
 
 class Pipeline:
     def __init__(self,project,workflows,queue,work):
@@ -22,7 +23,8 @@ class Pipeline:
         mode="flux" if kind=="image" else {"singing":"a2v","cinematic":"i2v"}[scene["mode"]]
         if mode not in config: raise ValueError("Missing registered workflow: "+mode)
         version=config[mode]
-        conditioning=resolve_identity(self.project,pid,scene,config) if kind=="image" else None
+        production=resolve_production(self.project,pid,scene)
+        conditioning=(production or resolve_identity(self.project,pid,scene,config)) if kind=="image" else None
         if conditioning is not None:
             variants=config.get("flux_variants",{})
             count=str(len(conditioning["entries"]))
@@ -35,7 +37,7 @@ class Pipeline:
         if two_stage:
             settings["spatial_multiple"]=64
         values=aligned_video_settings(scene,**settings)
-        values['prompt']=conditioning['prompt'] if conditioning is not None else effective_prompt(scene,kind)
+        values['prompt']=conditioning['prompt'] if conditioning is not None else production['video_prompt'] if production is not None else effective_prompt(scene,kind)
         if two_stage:
             values["width"]//=2
             values["height"]//=2
@@ -77,6 +79,8 @@ class Pipeline:
         if conditioning is not None:
             identity["conditioning"]={k:v for k,v in conditioning.items() if k not in ("entries","prompt")}
             identity["conditioning"]["references"]=[{k:v for k,v in entry.items() if k!="path"} for entry in conditioning["entries"]]
+        if production is not None and kind=="video":
+            identity["production"]={"revision":production["production_revision"],"compiler":production["version"],"lip_sync_target":scene["shot"]["lip_sync_target"]}
         identity["timeline_interval"]=[scene["start_frame"],scene["end_frame"]] if kind=="video" else None
         return {"scene":scene["id"],"inputs":identity,"graph":graph,"node":node}
 
