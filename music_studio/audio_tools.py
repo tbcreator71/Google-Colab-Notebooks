@@ -60,3 +60,29 @@ def separate(project,pid,work,cancel,log=print,force=False):
         entry=project.asset(pid,"vocals",stem)
         atomic_json(project.project(pid)/"vocal-separation.json",{"method":"htdemucs","master":data["assets"]["master"],"vocals":entry})
         return {"items":[{"status":"complete","reused":False}]}
+
+def suggest_modes(master,vocals,scenes,threshold_db=-35.0,min_activity=0.25):
+    """Energy-based suggestions only, not a linguistic singing detector."""
+    if not -70<=threshold_db<=-10 or not 0<=min_activity<=1:
+        raise ValueError("Invalid activity threshold")
+    duration=probe(master,"a")
+    if duration>3600: raise ValueError("Audio exceeds one hour")
+    if abs(probe(vocals,"a")-duration)>0.04:
+        raise ValueError("Vocal stem must align with master")
+    rate=8000
+    raw=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-i",str(vocals),"-vn","-ac","1","-ar",str(rate),"-f","s16le","-"],timeout=120)
+    samples=array.array("h")
+    samples.frombytes(raw)
+    if sys.byteorder!="little": samples.byteswap()
+    # One RMS measurement per video frame, using the original 25 fps timeline.
+    step=rate//25
+    energies=[math.sqrt(sum(x*x for x in samples[i:i+step])/step)/32768 for i in range(0,len(samples),step)]
+    peak=max(energies,default=0)
+    threshold=max(0.003,peak*10**(threshold_db/20))
+    rows=[]
+    for scene in scenes:
+        start,end=scene["start_frame"],scene["end_frame"]
+        count=sum(x>=threshold for x in energies[start:end])
+        activity=count/(end-start)
+        rows.append({"scene":scene["id"],"activity":round(activity,4),"suggested_mode":"singing" if activity>=min_activity and count>0 else "cinematic"})
+    return {"method":"frame-rms-v1","threshold":threshold,"threshold_db":threshold_db,"min_activity":min_activity,"scenes":rows}
