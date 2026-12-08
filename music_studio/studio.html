@@ -21,7 +21,7 @@ function action(id,fn){$(id).onclick=async()=>{try{msg("");await fn()}catch(e){m
 function option(value,text){let o=document.createElement("option");o.value=value;o.textContent=text;return o}
 async function projects(){let rows=await api("/api/projects");$("projects").replaceChildren(...rows.map(r=>option(r.id,r.name)));if(pid)$("projects").value=pid}
 const briefKeys={concept:"Overall concept",setting:"Stage / locations",wardrobe:"Wardrobe",hair_makeup:"Hair and makeup",lighting:"Lighting",cast:"Band and supporting performers",props:"Props",camera:"Camera style",continuity:"Continuity rules",exclusions:"Avoid",emotional_arc:"Emotional arc",lyrics:"Original lyrics"};
-let directorProject=null,previewText=null,restoreRevision=null;
+let directorProject=null,previewText=null,restoreRevision=null,directorSavedScenes="",directorSavedBrief="";
 for(const [key,label] of Object.entries(briefKeys)){
  const l=document.createElement("label"),t=document.createElement("textarea");l.textContent=label;t.id="brief-"+key;t.placeholder=label;t.dir=key==="lyrics"?"auto":"ltr";l.style.width="100%";l.append(t);$("briefFields").append(l);
 }
@@ -35,6 +35,7 @@ async function loadDirector(){
  $("directorRevisions").replaceChildren(...result.revisions.map(r=>option(r.id,new Date(r.created_ns/1000000).toLocaleString()+" · "+r.scene_count+" scenes")));
  if(directorProject!==current){$("directorJson").value="";$("directorFile").value="";directorProject=current;resetDirectorPreview()}
  for(const k of Object.keys(briefKeys))$("brief-"+k).value=data.visual_direction?.[k]||"";
+ directorSavedScenes=JSON.stringify(data.scenes);directorSavedBrief=JSON.stringify(readBrief());
 }
 async function saveDirectorInputs(){
  if(data.scenes.length)await api(base()+"/timeline",{scenes:data.scenes});
@@ -42,13 +43,13 @@ async function saveDirectorInputs(){
  resetDirectorPreview();
 }
 action("saveBrief",async()=>{await saveDirectorInputs();await loadDirector();msg("Creative brief saved")});
-async function packet(){await saveDirectorInputs();return api(base()+"/director/packet")}
+async function packet(){if(!data)throw Error("Open a project first");await saveDirectorInputs();if(!data.scenes.length){data.scenes=await api(base()+"/timeline",{seconds:Number($("seconds").value)});render();historySignature="";await refreshHistory()}await loadDirector();return api(base()+"/director/packet")}
 action("packet",async()=>{const p=await packet();const url=URL.createObjectURL(new Blob([JSON.stringify(p,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=url;a.download="ALINA-planning-"+pid+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);msg("Upload the packet to ChatGPT and request the complete storyboard JSON")});
 action("copyPacket",async()=>{const p=await packet();await navigator.clipboard.writeText(JSON.stringify(p,null,2));msg("Planning packet and instructions copied")});
 $("directorJson").oninput=resetDirectorPreview;
 $("directorFile").onchange=async()=>{try{const f=$("directorFile").files[0];if(!f)return;if(f.size>16*1024*1024)throw Error("Storyboard exceeds 16 MiB");$("directorJson").value=await f.text();resetDirectorPreview()}catch(e){msg(e.message)}};
-action("directorPreview",async()=>{resetDirectorPreview();const raw=$("directorJson").value;if(raw.length>16000000)throw Error("Storyboard too large");const p=JSON.parse(raw);const result=await api(base()+"/director/import-preview",p);previewText=raw;$("directorApply").disabled=false;$("directorDiff").textContent=result.scene_count+" scenes; "+result.singing+" singing, "+result.cinematic+" cinematic. Changed: "+result.changed.join(", ")+". Locked: "+result.locked.join(", ")+"\n\n"+result.scenes.map(s=>s.id+" · "+s.mode+" · "+(s.image_prompt||s.prompt)+"\nMotion: "+(s.video_prompt||s.prompt)).join("\n\n")});
-action("directorApply",async()=>{if(previewText!==$("directorJson").value)throw Error("Preview this storyboard first");await api(base()+"/director/import-apply",JSON.parse(previewText));resetDirectorPreview();await load(pid);msg("Storyboard imported. Review scenes before generating media.")});
+action("directorPreview",async()=>{resetDirectorPreview();const current=pid,raw=$("directorJson").value;if(raw.length>16000000)throw Error("Storyboard too large");const p=JSON.parse(raw);const result=await api(base()+"/director/import-preview",p);if(pid!==current||$("directorJson").value!==raw)return;previewText=raw;$("directorApply").disabled=false;$("directorDiff").textContent=result.scene_count+" scenes; "+result.singing+" singing, "+result.cinematic+" cinematic. Changed: "+result.changed.join(", ")+". Locked: "+result.locked.join(", ")+"\n\n"+result.scenes.map(s=>s.id+" · "+s.mode+" · "+(s.image_prompt||s.prompt)+"\nMotion: "+(s.video_prompt||s.prompt)).join("\n\n")});
+action("directorApply",async()=>{if(previewText!==$("directorJson").value)throw Error("Preview this storyboard first");if(JSON.stringify(data.scenes)!==directorSavedScenes||JSON.stringify(readBrief())!==directorSavedBrief)throw Error("Unsaved edits detected; save them and export a fresh packet first");await api(base()+"/director/import-apply",JSON.parse(previewText));resetDirectorPreview();await load(pid);msg("Storyboard imported. Review scenes before generating media.")});
 action("directorRestore",async()=>{const v=$("directorRevisions").value;if(!v)throw Error("No saved revision");if(!confirm("Restore this storyboard? Generated media will be retained."))return;await api(base()+"/director/restore",{version:v,base_revision:restoreRevision});resetDirectorPreview();await load(pid);msg("Storyboard restored")});
 action("selectAll",()=>document.querySelectorAll(".pick").forEach(x=>x.checked=true));
 action("selectNone",()=>document.querySelectorAll(".pick").forEach(x=>x.checked=false));
@@ -154,7 +155,7 @@ async function classify(apply){
 }
 action("suggestModes",()=>classify(false));action("applyModes",()=>classify(true));
 action("segment",async()=>{await api(base()+"/timeline",{seconds:Number($("seconds").value)});await load(pid)});
-action("save",async()=>{await api(base()+"/timeline",{scenes:data.scenes});msg("Timeline saved")});
+action("save",async()=>{await api(base()+"/timeline",{scenes:data.scenes});directorSavedScenes=JSON.stringify(data.scenes);resetDirectorPreview();msg("Timeline saved")});
 action("register",async()=>{let r=await api("/api/workflows",JSON.parse($("workflow").value));msg("Registered: "+r.version)});
 action("saveConfig",async()=>{await api(base()+"/config",JSON.parse($("config").value));msg("Configuration saved")});
 async function generate(kind){await api(base()+"/timeline",{scenes:data.scenes});let ids=data.scenes.filter((s,i)=>document.querySelectorAll(".pick")[i].checked).map(s=>s.id);if(!ids.length)throw Error("Select scenes");await api(base()+"/generate/"+kind,{scenes:ids,force:$("force").checked})}
