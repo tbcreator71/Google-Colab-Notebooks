@@ -121,4 +121,23 @@ class ProductionTests(unittest.TestCase):
             self.assertNotIn("PRIVATE_LYRICS",json.dumps(request.call_args.kwargs["json"]))
             self.assertIsNone(self.production.current(self.pid)["revision"])
 
+    def test_global_direction_has_independent_response_schema(self):
+        from music_studio.gemini_director import global_direction_payload
+        b=self.production.draft(self.pid,"ensemble")
+        packet={"existing_timeline":[{"id":"s1","start_frame":0,"end_frame":125,"mode":"cinematic"},{"id":"s2","start_frame":125,"end_frame":250,"mode":"cinematic"}],
+                "production_bible":b,"creative_brief":{"concept":"Ensemble performance"},
+                "instructions":"LEGACY_CONFLICTING_ENVELOPE"}
+        payload=global_direction_payload(packet,{"s2"},0,[])
+        prompt=payload["contents"][0]["parts"][0]["text"]
+        self.assertNotIn("LEGACY_CONFLICTING_ENVELOPE",prompt)
+        schema=payload["generationConfig"]["responseSchema"]
+        self.assertEqual(set(schema["required"]),{"visual_arc","shots"})
+        self.assertEqual(schema["properties"]["shots"]["items"]["properties"]["id"]["enum"],["s2"])
+        self.assertEqual(set(schema["properties"]["shots"]["items"]["required"]),{"id","mode","section","shot"})
+        self.assertEqual(payload["generationConfig"]["responseMimeType"],"application/json")
+
+    def test_proposal_state_initialized_before_catalog(self):
+        html=(Path(__file__).resolve().parents[1]/"studio.html").read_text()
+        self.assertLess(html.index("let proposalRunning="),html.index("loadGeminiProvider();"))
+
 if __name__=="__main__": unittest.main()
