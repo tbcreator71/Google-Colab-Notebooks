@@ -5,7 +5,7 @@
 </style><main><h1>ALINA / Music Video Studio</h1><p><a href="/comfy/" target="_blank" rel="noopener">Open native ComfyUI (experimental)</a></p><p><small>Development interface · registered API workflows required</small></p><div id="message" role="status"></div>
 <section><h2>Project</h2><select id="projects"></select><button id="open">Open</button><input id="name" placeholder="New project name"><button id="create">Create</button></section>
 <section><h2>Artist identity library</h2><select id="artists"></select><input id="artistName" placeholder="Artist name" value="ALINA HADDAD"><button id="createArtist">Create artist</button><div id="artistRefs"></div><input id="artistRole" value="reference_1" placeholder="Reference role"><input id="artistFile" type="file" accept="image/png,image/jpeg,image/webp"><button id="uploadArtist">Upload reference</button><button id="attachArtist">Assign / refresh project identity</button><p id="attachedArtist"></p><small>Projects retain the reference snapshot until explicitly refreshed. Project reference uploads override matching artist roles.</small></section><section><h2>Song and references</h2><input id="role" value="master" placeholder="Asset role"><input id="file" type="file"><button id="upload">Upload</button><small>Roles: master, vocals, reference_1, reference_2, or a scene keyframe role.</small><div id="assets"></div><audio id="audio" controls preload="metadata"></audio><button id="separate">Extract vocals</button><label><input id="replaceVocals" type="checkbox">Replace existing vocals</label><p><small>Master waveform · click to seek · vertical lines mark scene boundaries</small></p><canvas id="wave" width="1200" height="130" style="width:100%;height:130px;background:#11141b"></canvas><p><small>Vocal waveform</small></p><canvas id="vocalWave" width="1200" height="80" style="width:100%;height:80px;background:#11141b"></canvas></section>
-<section><h2>Storyboard Director</h2><p>Describe the video once. Generate a local storyboard or exchange a planning packet with ChatGPT. No GPU generation or paid API calls occur here.</p><label>Creative preset <select id="directorPreset"><option value="custom">Custom</option><option value="concert">Arena-rock concert (رغم الفراق)</option></select></label><button id="loadPreset">Load preset</button><div id="briefFields"></div><button id="saveBrief">Save creative brief</button><details><summary>Musical analysis and suggested cuts</summary><p>Local acoustic estimates, not exact lyric alignment. Existing timelines are preserved.</p><label>Minimum seconds <input id="analysisMin" type="number" min=".5" max="60" step=".5" value="3"></label><label>Target seconds <input id="analysisTarget" type="number" min=".5" max="60" step=".5" value="5"></label><label>Maximum seconds <input id="analysisMax" type="number" min=".5" max="60" step=".5" value="7"></label><button id="analyzeMusic">Analyze song</button><button id="applyAnalysis" disabled>Create suggested timeline</button><pre id="analysisSummary"></pre></details><p><strong>Local storyboard generator</strong> <small>Template-based, uses acoustic estimates, does not interpret lyrics.</small></p><label>Shot variation <input id="directorVariation" type="number" min="0" max="1000000" step="1" value="0"></label><button id="generateStoryboard">Generate storyboard</button><button id="regenerateStoryboard">Regenerate selected scenes</button><p><small>External director (optional)</small></p><button id="packet">Download planning packet</button><button id="copyPacket">Copy packet and instructions</button><p><label>Import storyboard JSON <input id="directorFile" type="file" accept=".json,application/json"></label></p><textarea id="directorJson" placeholder="Paste the complete storyboard JSON here"></textarea><button id="directorPreview">Preview changes</button><button id="directorApply" disabled>Apply storyboard</button><pre id="directorDiff"></pre><label>Previous storyboard <select id="directorRevisions"></select></label><button id="directorRestore">Restore version</button></section><section><h2>Storyboard</h2><button id="selectAll">Select all</button><button id="selectNone">Select none</button><label>Scene seconds <input id="seconds" type="number" min=".5" max="60" step=".5" value="5"></label><button id="segment">Create timeline</button><button id="save">Save edits</button><button id="suggestModes">Suggest scene modes</button><button id="applyModes">Classify unassigned scenes</button><pre id="modeSuggestions"></pre><div id="scenes"></div></section>
+<section><h2>Storyboard Director</h2><p>Describe the video once. Generate a storyboard with Gemini or exchange a planning packet with ChatGPT. Gemini requests consume your API quota and may incur charges according to your Google account.</p><label>Creative preset <select id="directorPreset"><option value="custom">Custom</option><option value="concert">Arena-rock concert (رغم الفراق)</option></select></label><button id="loadPreset">Load preset</button><div id="briefFields"></div><button id="saveBrief">Save creative brief</button><details><summary>Musical analysis and suggested cuts</summary><p>Local acoustic estimates, not exact lyric alignment. Existing timelines are preserved.</p><label>Minimum seconds <input id="analysisMin" type="number" min=".5" max="60" step=".5" value="3"></label><label>Target seconds <input id="analysisTarget" type="number" min=".5" max="60" step=".5" value="5"></label><label>Maximum seconds <input id="analysisMax" type="number" min=".5" max="60" step=".5" value="7"></label><button id="analyzeMusic">Analyze song</button><button id="applyAnalysis" disabled>Create suggested timeline</button><pre id="analysisSummary"></pre></details><p><strong>Gemini Storyboard Director</strong></p><p id="geminiStatus">Checking configuration...</p><label>Gemini model <input id="geminiModel" value="gemini-2.5-flash"></label><p><label><input id="geminiConsent" type="checkbox">Allow Google Gemini to process this project’s creative brief, lyrics and planning metadata.</label></p><p><label><input id="geminiAudio" type="checkbox">Also send a compressed copy of the original song audio.</label></p><small>Check your Google API quota and data-use terms before generating. No automatic model switch.</small><label>Shot variation <input id="directorVariation" type="number" min="0" max="1000000" step="1" value="0"></label><button id="generateStoryboard">Generate storyboard</button><button id="regenerateStoryboard" hidden disabled>Regenerate selected scenes (pending)</button><p><small>External director (optional)</small></p><button id="packet">Download planning packet</button><button id="copyPacket">Copy packet and instructions</button><p><label>Import storyboard JSON <input id="directorFile" type="file" accept=".json,application/json"></label></p><textarea id="directorJson" placeholder="Paste the complete storyboard JSON here"></textarea><button id="directorPreview">Preview changes</button><button id="directorApply" disabled>Apply storyboard</button><pre id="directorDiff"></pre><label>Previous storyboard <select id="directorRevisions"></select></label><button id="directorRestore">Restore version</button></section><section><h2>Storyboard</h2><button id="selectAll">Select all</button><button id="selectNone">Select none</button><label>Scene seconds <input id="seconds" type="number" min=".5" max="60" step=".5" value="5"></label><button id="segment">Create timeline</button><button id="save">Save edits</button><button id="suggestModes">Suggest scene modes</button><button id="applyModes">Classify unassigned scenes</button><pre id="modeSuggestions"></pre><div id="scenes"></div></section>
 <details><summary>Advanced workflow configuration</summary><p>Register a reviewed API graph and its bindings using the JSON record described in workflow_setup.md.</p><textarea id="workflow" placeholder='{"mode":"a2v","graph":{},"bindings":{},"output_node":"...","provenance":{}}'></textarea><button id="register">Register workflow</button><p>Project generation configuration (workflow versions, reference roles, settings and model inventory).</p><textarea id="config">{}</textarea><button id="saveConfig">Save configuration</button></details>
 <section><h2>Generation</h2><button id="images">Generate keyframes</button><button id="videos">Generate videos</button><label><input id="force" type="checkbox">Regenerate selected scenes</label><button id="cancel">Cancel generation</button><p id="status"></p><pre id="queue"></pre></section>
 <section><h2>Full-video review</h2><select id="height"><option>720</option><option selected>1080</option><option>2160</option></select><button id="export">Assemble export</button><select id="exports"></select><button id="view">Open export</button><video id="preview" controls preload="metadata"></video><a id="download" hidden>Download video</a></section>
@@ -33,7 +33,7 @@ async function loadDirector(){
  if(pid!==current)return;
  restoreRevision=result.base_revision;
  $("directorRevisions").replaceChildren(...result.revisions.map(r=>option(r.id,new Date(r.created_ns/1000000).toLocaleString()+" · "+r.scene_count+" scenes")));
- if(directorProject!==current){$("directorJson").value="";$("directorFile").value="";directorProject=current;resetDirectorPreview();resetAnalysis()}
+ if(directorProject!==current){$("directorJson").value="";$("directorFile").value="";directorProject=current;$("geminiConsent").checked=false;$("geminiAudio").checked=false;resetDirectorPreview();resetAnalysis()}
  for(const k of Object.keys(briefKeys))$("brief-"+k).value=data.visual_direction?.[k]||"";
  directorSavedScenes=JSON.stringify(data.scenes);directorSavedBrief=JSON.stringify(readBrief());
 }
@@ -82,27 +82,34 @@ action("loadPreset",async()=>{
  for(const [k,v] of Object.entries(values))if(briefKeys[k])$("brief-"+k).value=v;
  resetDirectorPreview();msg("Preset loaded into the editor; save or generate to persist")
 });
-async function generateLocal(selectedOnly){
+async function loadGeminiProvider(){
+ try{
+ const provider=await api("/api/director/provider");
+ $("geminiStatus").textContent=provider.configured?"Gemini API key configured":"GEMINI_API_KEY missing. Set Colab Secret and restart Studio.";
+ $("geminiModel").value=provider.default_model;
+ $("generateStoryboard").disabled=!provider.configured;
+ }catch(e){$("geminiStatus").textContent=e.message;$("generateStoryboard").disabled=true}
+}
+loadGeminiProvider();
+action("generateStoryboard",async()=>{
  if(!data)throw Error("Open a project first");
- const current=pid;
- const selected=selectedOnly?data.scenes.filter((s,i)=>document.querySelectorAll(".pick")[i]?.checked&&!s.locked).map(s=>s.id):null;
- if(selectedOnly&&!selected.length)throw Error("Select at least one unlocked scene");
- const variation=Number($("directorVariation").value);
+ if(!$("geminiConsent").checked)throw Error("Consent to Gemini processing is required");
+ const current=pid,variation=Number($("directorVariation").value),model=$("geminiModel").value.trim(),send_audio=$("geminiAudio").checked;
  if(!Number.isInteger(variation)||variation<0||variation>1000000)throw Error("Invalid variation");
- if(!selectedOnly&&data.scenes.some(s=>!s.locked&&(s.image_prompt||s.prompt))&&!confirm("Draft replacements for all unlocked scenes? Existing media is retained."))return;
- $("generateStoryboard").disabled=true;$("regenerateStoryboard").disabled=true;
+ if(!/^gemini-[a-zA-Z0-9.-]{1,80}$/.test(model))throw Error("Invalid model name");
+ if(!confirm("Send this project's creative brief, lyrics and planning metadata"+(send_audio?" plus compressed song audio":"")+" to Google Gemini? API quota or charges may apply."))return;
+ $("generateStoryboard").disabled=true;
  try{
  await prepareDirector();
  if(pid!==current)return;
- const result=await api(base()+"/director/generate",{selected,variation});
+ msg("Requesting Gemini storyboard...");
+ const result=await api(base()+"/director/generate",{model,variation,consent:true,send_audio});
  if(pid!==current)return;
  $("directorJson").value=JSON.stringify(result.plan,null,2);
  showDirectorPreview(result.preview,$("directorJson").value,result.warning);
- msg("Local storyboard draft ready. Apply storyboard to save it.");
- }finally{$("generateStoryboard").disabled=false;$("regenerateStoryboard").disabled=false}
-}
-action("generateStoryboard",()=>generateLocal(false));
-action("regenerateStoryboard",()=>generateLocal(true));
+ msg("Gemini draft ready. Apply storyboard to save it.");
+ }finally{$("generateStoryboard").disabled=false}
+});
 action("packet",async()=>{const p=await packet();const url=URL.createObjectURL(new Blob([JSON.stringify(p,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=url;a.download="ALINA-planning-"+pid+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);msg("Upload the packet to ChatGPT and request the complete storyboard JSON")});
 action("copyPacket",async()=>{const p=await packet();await navigator.clipboard.writeText(JSON.stringify(p,null,2));msg("Planning packet and instructions copied")});
 $("directorJson").oninput=resetDirectorPreview;
