@@ -24,6 +24,7 @@ from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_mo
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .production import Productions
+from .prompt_compiler import resolve_production
 from .identity import FaceEngine
 from .identity_refs import IdentityProfiles
 from .identity_assessment import Assessments
@@ -218,11 +219,11 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         rows=[]
         for scene in data["scenes"]:
             try:
-                result=resolve_identity(project,pid,scene,settings)
+                result=resolve_production(project,pid,scene) or resolve_identity(project,pid,scene,settings)
                 if result is None:
                     rows.append({"scene":scene["id"],"status":"legacy",**classify_identity(scene,data.get("artist",{}).get("name",""))})
                 else:
-                    rows.append({"scene":scene["id"],"status":"ready","framing":result["framing"],"expectation":result["expectation"],"reason":result["reason"],"references":[{k:v for k,v in e.items() if k!="path"} for e in result["entries"]]})
+                    rows.append({"scene":scene["id"],"status":"ready","framing":result["framing"],"expectation":result["expectation"],"reason":result.get("reason","structured cast"),"references":[{k:v for k,v in e.items() if k!="path"} for e in result["entries"]]})
             except (ValueError,OSError) as exc:
                 rows.append({"scene":scene["id"],"status":"error","error":str(exc)})
         return rows
@@ -322,6 +323,22 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             seconds=float(data.get("seconds",5))
             if not .5<=seconds<=60: raise ValueError("Scene length must be .5–60 seconds")
             return project.initialize_timeline(pid,seconds)
+
+    @app.get("/api/projects/{pid}/production/prompts")
+    def production_prompts(pid:str):
+        data=project.read(pid)
+        result=[]
+        for scene in data["scenes"]:
+            try:
+                compiled=resolve_production(project,pid,scene)
+                if compiled is None:
+                    result.append({"scene":scene["id"],"status":"legacy"})
+                    continue
+                result.append({"scene":scene["id"],"status":"ready",**{k:v for k,v in compiled.items() if k!="entries"},
+                               "references":[{k:v for k,v in e.items() if k!="path"} for e in compiled["entries"]]})
+            except (ValueError,OSError,KeyError) as exc:
+                result.append({"scene":scene["id"],"status":"error","error":str(exc)})
+        return result
 
     @app.get("/api/projects/{pid}/production")
     def production_read(pid:str):
