@@ -42,6 +42,11 @@ class IdentityProfiles:
         if any(k not in record["references"] or v not in PURPOSES for k,v in purposes.items()): raise ValueError("Invalid reference purpose")
         purposes.setdefault(primary,"face_front")
         for role in alternates: purposes.setdefault(role,"face_three_quarter")
+        # Reuse an identical previously enrolled profile rather than recomputing embeddings.
+        previous=self.current(artist)
+        if previous and previous["engine"]==VERSION and previous["references"]==record["references"] and previous["primary"]==primary and previous["purposes"]==purposes and [f["role"] for f in previous["faces"]]==roles:
+            if all((self.directory(artist)/f["crop"]).is_file() and digest(self.directory(artist)/f["crop"])==f["crop_sha256"] for f in previous["faces"]):
+                return public_profile(previous)
         directory=self.directory(artist)
         directory.mkdir(exist_ok=True)
         faces=[]
