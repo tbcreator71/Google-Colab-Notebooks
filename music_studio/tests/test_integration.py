@@ -78,4 +78,29 @@ class PersistenceIntegration(unittest.TestCase):
             self.assertEqual(state["items"][0]["status"],"cancelled")
             self.assertEqual(q.read(pid,"image"),state)
 
+    def test_restart_recovery(self):
+        from music_studio.store import atomic_json
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            project=Project(root/"projects")
+            pid=project.create("Recovery")
+            source=root/"image.png"
+            source.write_bytes(b"synthetic result")
+            inputs={"seed":42}
+            record=project.commit_result(pid,"a","image",source,inputs)
+            q=GenerationQueue(project)
+            atomic_json(q.path(pid,"image"),{"kind":"image","items":[{"scene":"a","inputs":inputs,"status":"running"},{"scene":"b","inputs":inputs,"status":"pending"}]})
+            self.assertEqual(q.recover(),2)
+            items=q.read(pid,"image")["items"]
+            self.assertEqual(items[0]["version"],record["version"])
+            self.assertEqual(items[0]["status"],"complete")
+            self.assertEqual(items[1]["status"],"interrupted")
+            self.assertEqual(q.recover(),0)
+            calls=[]
+            def generate(job,cancel):
+                calls.append(job["scene"])
+                return source
+            q.run(pid,"image",[{"scene":"a","inputs":inputs},{"scene":"b","inputs":inputs}],generate)
+            self.assertEqual(calls,["b"])
+
 if __name__=="__main__": unittest.main()
