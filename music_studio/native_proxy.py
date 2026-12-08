@@ -15,9 +15,13 @@ HOP={"connection","keep-alive","proxy-authenticate","proxy-authorization","te","
 def install_native(app,password,operation,lock,upstream="http://127.0.0.1:8188"):
     @app.api_route("/comfy/{path:path}",methods=["GET","HEAD","POST","PUT","PATCH","DELETE","OPTIONS"])
     async def proxy(request:Request,path:str):
-        if request.method not in ("GET","HEAD","OPTIONS") and operation.locked():
+        mutating=request.method not in ("GET","HEAD","OPTIONS")
+        if mutating and not operation.acquire(blocking=False):
             return Response("Studio generation active",409)
+        def release():
+            if mutating: operation.release()
         if path.startswith("/") or ".." in path.split("/"):
+            release()
             return Response("Invalid path",400)
         headers={k:v for k,v in request.headers.items() if k.lower() not in HOP and k.lower() not in ("origin","referer")}
         # Never forward credentials, external Origin, or redirects to another host.
@@ -29,20 +33,24 @@ def install_native(app,password,operation,lock,upstream="http://127.0.0.1:8188")
             upstream_response=await client.send(req,stream=True)
         except httpx.HTTPError:
             await client.aclose()
+            release()
             return Response("ComfyUI unavailable",502)
         out={k:v for k,v in upstream_response.headers.items() if k.lower() not in HOP and k.lower() not in ("set-cookie","content-encoding","location")}
         location=upstream_response.headers.get("location")
         if location:
             parsed=urlsplit(location)
-            if parsed.netloc and parsed.netloc!="127.0.0.1:8188":
+            if (parsed.scheme and parsed.scheme not in ("http","https")) or (parsed.netloc and parsed.netloc!="127.0.0.1:8188"):
                 await upstream_response.aclose();await client.aclose()
+                release()
                 return Response("External redirect blocked",502)
             out["location"]="/comfy/"+parsed.path.lstrip("/")+(("?"+parsed.query) if parsed.query else "")
         async def chunks():
             try:
                 async for chunk in upstream_response.aiter_bytes(): yield chunk
             finally:
-                await upstream_response.aclose();await client.aclose()
+                try:
+                    await upstream_response.aclose();await client.aclose()
+                finally: release()
         return StreamingResponse(chunks(),status_code=upstream_response.status_code,headers=out)
 
     @app.websocket("/comfy/ws")
