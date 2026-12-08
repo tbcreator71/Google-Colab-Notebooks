@@ -44,6 +44,35 @@ class Workflows:
         if fingerprint(record)!=version: raise IOError("Workflow integrity mismatch")
         return record
 
+    def flux_variant(self,version,count,variants=None):
+        """Resolve missing variants from the registered base graph, not stale project defaults."""
+        if type(count) is not int or not 0<=count<=4: raise ValueError("FLUX reference count must be 0–4")
+        base=self.load("flux",version)
+        from .flux_graph import flux_graph,register_flux
+        def model_names(record):
+            graph=record["graph"]
+            return {key:graph[node]["inputs"][field] for key,node,field in (
+                ("transformer","1","unet_name"),("encoder","2","clip_name"),("vae","3","vae_name"))}
+        try:
+            models=model_names(base)
+            expected,bindings,node=flux_graph(models,sum(k.startswith("reference_") for k in base["bindings"]))
+        except (KeyError,TypeError,ValueError) as exc:
+            raise ValueError("Selected FLUX graph is not a supported bundled workflow; choose a compatible registered FLUX workflow") from exc
+        # Do not silently substitute a different model or a custom graph.
+        if base["graph"]!=expected or base["bindings"]!=bindings or base["output_node"]!=node:
+            raise ValueError("Selected FLUX graph differs from the bundled graph; cannot safely derive reference variants")
+        target_graph,target_bindings,target_node=flux_graph(models,count)
+        for candidate in (version,(variants or {}).get(str(count))):
+            if not candidate: continue
+            try:
+                row=self.load("flux",candidate)
+                if row["graph"]==target_graph and row["bindings"]==target_bindings and row["output_node"]==target_node:
+                    return candidate
+            except (OSError,ValueError,KeyError,TypeError): pass
+        resolved=register_flux(self,models,base["provenance"]["revision"],count)
+        self.comfy.log(f"Registered missing FLUX variant: {count} references, {resolved[:12]}")
+        return resolved
+
     def prepare(self,mode,version,values,assets):
         record=self.load(mode,version)
         values=dict(values)
