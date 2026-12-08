@@ -20,7 +20,7 @@ class Workflows:
     def register(self,mode,graph,bindings,output_node,provenance):
         if mode not in REQUIRED: raise ValueError("Unknown workflow mode")
         if not REQUIRED[mode].issubset(bindings): raise ValueError("Missing required bindings")
-        if mode=="flux" and not any(k.startswith("reference_") for k in bindings):
+        if mode=="flux" and not any(k.startswith("reference_") for k in bindings) and provenance.get("reference_count")!=0:
             raise ValueError("FLUX workflow must support reference conditioning")
         if str(output_node) not in graph: raise ValueError("Missing output node")
         defaults={}
