@@ -52,7 +52,8 @@ class Artists:
             raise IOError("Artist reference destination verification failed for "+role+"; retry upload")
         entry={"file":name,"sha256":checksum}
         if record["references"].get(role)!=entry:
-            record.pop("identity_profile",None)
+            previous=record.pop("identity_profile",None)
+            if previous: record["stale_identity_profile"]=previous
         record["references"][role]=entry
         atomic_json(self.folder(artist)/"artist.json",record)
         return entry
