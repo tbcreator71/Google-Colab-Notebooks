@@ -14,7 +14,7 @@ def validate_shot(shot,bible,mode):
     subjects={**members,**groups}
     worlds={w["id"] for w in bible["environments"]}
     if shot["framing"] not in FRAMINGS: raise ValueError("Invalid shot framing")
-    if shot["environment"] is not None and shot["environment"] not in worlds: raise ValueError("Unknown shot environment")
+    if shot["environment"] is not None and (not isinstance(shot["environment"],str) or shot["environment"] not in worlds): raise ValueError("Unknown shot environment")
     for k in ("camera","depth_of_field","motion"): string(shot[k],2000)
     if not isinstance(shot["visible_cast"],list) or len(shot["visible_cast"])>128: raise ValueError("Invalid visible cast")
     seen=set()
@@ -44,6 +44,7 @@ def validate_shot(shot,bible,mode):
     if not isinstance(focus,list) or any(not isinstance(x,str) or x not in visible for x in focus) or len(set(focus))!=len(focus):
         raise ValueError("Focus must name visible subjects")
     target=shot["lip_sync_target"]
+    if target is not None and not isinstance(target,str): raise ValueError("Invalid lip-sync target")
     if mode=="singing":
         if target not in required or target not in members or members[target]["role"]!="vocalist": raise ValueError("Singing shot needs one required vocalist target")
         slot=next(s for s in shot["visible_cast"] if s["subject"]==target)
