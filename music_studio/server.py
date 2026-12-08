@@ -80,10 +80,14 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         if local.exists():
             saved=json.loads(local.read_text())
             # New variants are compatible only when the saved model inventory agrees.
-            if defaults.exists() and not saved.get('flux_variants'):
+            if defaults.exists():
                 current=json.loads(defaults.read_text())
-                if saved.get('model_inventory',{}).get('flux')==current.get('model_inventory',{}).get('flux'):
-                    saved['flux_variants']=current.get('flux_variants',{})
+                old_inventory=saved.get('model_inventory')
+                new_inventory=current.get('model_inventory')
+                if isinstance(old_inventory,dict) and isinstance(new_inventory,dict) and old_inventory.get('flux')==new_inventory.get('flux'):
+                    saved['flux_variants']={**current.get('flux_variants',{}),**saved.get('flux_variants',{})}
+            # Derive variants on demand from the selected registered graph even
+            # when old inventory metadata differs. Never change selected models.
             return saved
         if defaults.exists(): return json.loads(defaults.read_text())
         return {}
