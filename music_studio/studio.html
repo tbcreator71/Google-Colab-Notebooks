@@ -5,7 +5,7 @@
 </style><main><h1>ALINA / Music Video Studio</h1><p><a href="/comfy/" target="_blank" rel="noopener">Open native ComfyUI (experimental)</a></p><p><small>Development interface · registered API workflows required</small></p><div id="message" role="status"></div>
 <section><h2>Project</h2><select id="projects"></select><button id="open">Open</button><input id="name" placeholder="New project name"><button id="create">Create</button></section>
 <section><h2>Artist identity library</h2><select id="artists"></select><input id="artistName" placeholder="Artist name" value="ALINA HADDAD"><button id="createArtist">Create artist</button><div id="artistRefs"></div><input id="artistRole" value="reference_1" placeholder="Reference role"><input id="artistFile" type="file" accept="image/png,image/jpeg,image/webp"><button id="uploadArtist">Upload reference</button><button id="attachArtist">Assign / refresh project identity</button><p id="attachedArtist"></p><small>Projects retain the reference snapshot until explicitly refreshed. Project reference uploads override matching artist roles.</small></section><section><h2>Song and references</h2><input id="role" value="master" placeholder="Asset role"><input id="file" type="file"><button id="upload">Upload</button><small>Roles: master, vocals, reference_1, reference_2, or a scene keyframe role.</small><div id="assets"></div><audio id="audio" controls preload="metadata"></audio><button id="separate">Extract vocals</button><label><input id="replaceVocals" type="checkbox">Replace existing vocals</label><p><small>Master waveform · click to seek · vertical lines mark scene boundaries</small></p><canvas id="wave" width="1200" height="130" style="width:100%;height:130px;background:#11141b"></canvas><p><small>Vocal waveform</small></p><canvas id="vocalWave" width="1200" height="80" style="width:100%;height:80px;background:#11141b"></canvas></section>
-<section><h2>Storyboard Director</h2><p>Describe the video once. Export a planning packet to ChatGPT, then import the complete storyboard. No GPU generation or paid API calls occur here.</p><div id="briefFields"></div><button id="saveBrief">Save creative brief</button><button id="packet">Download planning packet</button><button id="copyPacket">Copy packet and instructions</button><p><label>Import storyboard JSON <input id="directorFile" type="file" accept=".json,application/json"></label></p><textarea id="directorJson" placeholder="Paste the complete storyboard JSON here"></textarea><button id="directorPreview">Preview changes</button><button id="directorApply" disabled>Apply storyboard</button><pre id="directorDiff"></pre><label>Previous storyboard <select id="directorRevisions"></select></label><button id="directorRestore">Restore version</button></section><section><h2>Storyboard</h2><button id="selectAll">Select all</button><button id="selectNone">Select none</button><label>Scene seconds <input id="seconds" type="number" min=".5" max="60" step=".5" value="5"></label><button id="segment">Create timeline</button><button id="save">Save edits</button><button id="suggestModes">Suggest scene modes</button><button id="applyModes">Classify unassigned scenes</button><pre id="modeSuggestions"></pre><div id="scenes"></div></section>
+<section><h2>Storyboard Director</h2><p>Describe the video once. Export a planning packet to ChatGPT, then import the complete storyboard. No GPU generation or paid API calls occur here.</p><div id="briefFields"></div><button id="saveBrief">Save creative brief</button><details><summary>Musical analysis and suggested cuts</summary><p>Local acoustic estimates, not exact lyric alignment. Existing timelines are preserved.</p><label>Minimum seconds <input id="analysisMin" type="number" min=".5" max="60" step=".5" value="3"></label><label>Target seconds <input id="analysisTarget" type="number" min=".5" max="60" step=".5" value="5"></label><label>Maximum seconds <input id="analysisMax" type="number" min=".5" max="60" step=".5" value="7"></label><button id="analyzeMusic">Analyze song</button><button id="applyAnalysis" disabled>Create suggested timeline</button><pre id="analysisSummary"></pre></details><button id="packet">Download planning packet</button><button id="copyPacket">Copy packet and instructions</button><p><label>Import storyboard JSON <input id="directorFile" type="file" accept=".json,application/json"></label></p><textarea id="directorJson" placeholder="Paste the complete storyboard JSON here"></textarea><button id="directorPreview">Preview changes</button><button id="directorApply" disabled>Apply storyboard</button><pre id="directorDiff"></pre><label>Previous storyboard <select id="directorRevisions"></select></label><button id="directorRestore">Restore version</button></section><section><h2>Storyboard</h2><button id="selectAll">Select all</button><button id="selectNone">Select none</button><label>Scene seconds <input id="seconds" type="number" min=".5" max="60" step=".5" value="5"></label><button id="segment">Create timeline</button><button id="save">Save edits</button><button id="suggestModes">Suggest scene modes</button><button id="applyModes">Classify unassigned scenes</button><pre id="modeSuggestions"></pre><div id="scenes"></div></section>
 <details><summary>Advanced workflow configuration</summary><p>Register a reviewed API graph and its bindings using the JSON record described in workflow_setup.md.</p><textarea id="workflow" placeholder='{"mode":"a2v","graph":{},"bindings":{},"output_node":"...","provenance":{}}'></textarea><button id="register">Register workflow</button><p>Project generation configuration (workflow versions, reference roles, settings and model inventory).</p><textarea id="config">{}</textarea><button id="saveConfig">Save configuration</button></details>
 <section><h2>Generation</h2><button id="images">Generate keyframes</button><button id="videos">Generate videos</button><label><input id="force" type="checkbox">Regenerate selected scenes</label><button id="cancel">Cancel generation</button><p id="status"></p><pre id="queue"></pre></section>
 <section><h2>Full-video review</h2><select id="height"><option>720</option><option selected>1080</option><option>2160</option></select><button id="export">Assemble export</button><select id="exports"></select><button id="view">Open export</button><video id="preview" controls preload="metadata"></video><a id="download" hidden>Download video</a></section>
@@ -21,7 +21,7 @@ function action(id,fn){$(id).onclick=async()=>{try{msg("");await fn()}catch(e){m
 function option(value,text){let o=document.createElement("option");o.value=value;o.textContent=text;return o}
 async function projects(){let rows=await api("/api/projects");$("projects").replaceChildren(...rows.map(r=>option(r.id,r.name)));if(pid)$("projects").value=pid}
 const briefKeys={concept:"Overall concept",setting:"Stage / locations",wardrobe:"Wardrobe",hair_makeup:"Hair and makeup",lighting:"Lighting",cast:"Band and supporting performers",props:"Props",camera:"Camera style",continuity:"Continuity rules",exclusions:"Avoid",emotional_arc:"Emotional arc",lyrics:"Original lyrics"};
-let directorProject=null,previewText=null,restoreRevision=null,directorSavedScenes="",directorSavedBrief="";
+let analysisDraft=null, directorProject=null,previewText=null,restoreRevision=null,directorSavedScenes="",directorSavedBrief="";
 for(const [key,label] of Object.entries(briefKeys)){
  const l=document.createElement("label"),t=document.createElement("textarea");l.textContent=label;t.id="brief-"+key;t.placeholder=label;t.dir=key==="lyrics"?"auto":"ltr";l.style.width="100%";l.append(t);$("briefFields").append(l);
 }
@@ -33,7 +33,7 @@ async function loadDirector(){
  if(pid!==current)return;
  restoreRevision=result.base_revision;
  $("directorRevisions").replaceChildren(...result.revisions.map(r=>option(r.id,new Date(r.created_ns/1000000).toLocaleString()+" · "+r.scene_count+" scenes")));
- if(directorProject!==current){$("directorJson").value="";$("directorFile").value="";directorProject=current;resetDirectorPreview()}
+ if(directorProject!==current){$("directorJson").value="";$("directorFile").value="";directorProject=current;resetDirectorPreview();resetAnalysis()}
  for(const k of Object.keys(briefKeys))$("brief-"+k).value=data.visual_direction?.[k]||"";
  directorSavedScenes=JSON.stringify(data.scenes);directorSavedBrief=JSON.stringify(readBrief());
 }
@@ -43,7 +43,34 @@ async function saveDirectorInputs(){
  resetDirectorPreview();
 }
 action("saveBrief",async()=>{await saveDirectorInputs();await loadDirector();msg("Creative brief saved")});
-async function packet(){if(!data)throw Error("Open a project first");await saveDirectorInputs();if(!data.scenes.length){data.scenes=await api(base()+"/timeline",{seconds:Number($("seconds").value)});render();historySignature="";await refreshHistory()}await loadDirector();return api(base()+"/director/packet")}
+function resetAnalysis(){analysisDraft=null;$("applyAnalysis").disabled=true;$("analysisSummary").textContent=""}
+for(const id of ["analysisMin","analysisTarget","analysisMax"])$(id).oninput=resetAnalysis;
+function analysisSettings(){return {minimum:Number($("analysisMin").value),target:Number($("analysisTarget").value),maximum:Number($("analysisMax").value)}}
+action("analyzeMusic",async()=>{
+ if(!data)throw Error("Open a project first");
+ resetAnalysis();await saveDirectorInputs();await loadDirector();
+ const current=pid,settings=analysisSettings();
+ $("analyzeMusic").disabled=true;
+ try{
+ const result=await api(base()+"/director/analyze",settings);
+ if(pid!==current||JSON.stringify(settings)!==JSON.stringify(analysisSettings()))return;
+ analysisDraft={project:current,base_revision:result.base_revision,cache_key:result.cache_key,...settings};
+ const tempo=result.summary.tempo;
+ const lines=[tempo?"Estimated tempo: "+tempo.bpm+" BPM (correlation "+tempo.correlation+")":"Tempo not reliably estimated",...result.summary.warnings,
+ result.proposed.length+" suggested scenes; "+(result.total_frames/25).toFixed(2)+" seconds",
+ data.scenes.length?"Existing timeline retained. Proposed cuts are preview only.":"Apply to create the suggested timeline."];
+ for(const scene of result.proposed){const row=result.summary.scenes.find(r=>r.scene===scene.id);lines.push(scene.id+" · "+(scene.start_frame/25).toFixed(2)+"–"+(scene.end_frame/25).toFixed(2)+"s · "+scene.mode+" · vocals "+(row.vocal_activity===null?"unknown":Math.round(row.vocal_activity*100)+"%"))}
+ $("analysisSummary").textContent=lines.join("\n");
+ $("applyAnalysis").disabled=!!data.scenes.length;
+ }finally{$("analyzeMusic").disabled=false}
+});
+action("applyAnalysis",async()=>{
+ if(!analysisDraft||analysisDraft.project!==pid||data.scenes.length)throw Error("Analyze an empty timeline first");
+ if(JSON.stringify(data.scenes)!==directorSavedScenes||JSON.stringify(readBrief())!==directorSavedBrief)throw Error("Save edits and analyze again");
+ const {project,...request}=analysisDraft;
+ await api(base()+"/director/apply-analysis",request);resetAnalysis();await load(pid);msg("Suggested timeline created")
+});
+async function packet(){if(!data)throw Error("Open a project first");await saveDirectorInputs();if(!data.scenes.length){const settings=analysisSettings();const a=await api(base()+"/director/analyze",settings);data.scenes=await api(base()+"/director/apply-analysis",{...settings,base_revision:a.base_revision,cache_key:a.cache_key});resetAnalysis();render();historySignature="";await refreshHistory()}await loadDirector();return api(base()+"/director/packet")}
 action("packet",async()=>{const p=await packet();const url=URL.createObjectURL(new Blob([JSON.stringify(p,null,2)],{type:"application/json"}));const a=document.createElement("a");a.href=url;a.download="ALINA-planning-"+pid+".json";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);msg("Upload the packet to ChatGPT and request the complete storyboard JSON")});
 action("copyPacket",async()=>{const p=await packet();await navigator.clipboard.writeText(JSON.stringify(p,null,2));msg("Planning packet and instructions copied")});
 $("directorJson").oninput=resetDirectorPreview;
