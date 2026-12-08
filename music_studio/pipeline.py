@@ -6,6 +6,7 @@ from .workflows import aligned_video_settings
 from .store import digest
 from .queue import Cancelled
 from .artists import Artists
+from .director import effective_prompt
 
 class Pipeline:
     def __init__(self,project,workflows,queue,work):
@@ -27,6 +28,7 @@ class Pipeline:
         if two_stage:
             settings["spatial_multiple"]=64
         values=aligned_video_settings(scene,**settings)
+        values['prompt']=effective_prompt(scene,kind)
         if two_stage:
             values["width"]//=2
             values["height"]//=2
