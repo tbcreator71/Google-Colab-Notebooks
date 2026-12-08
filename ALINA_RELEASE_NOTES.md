@@ -49,3 +49,6 @@ Compact whole-song arc, six-scene shot checkpoints and six-scene prose batches. 
 
 ## v0.7.3 — Deterministic storyboard finalization
 Structured shots already contain the generation contract. Remove the redundant Gemini prose pass that failed after 51/51 validated shots. Construct storyboard headers, scene IDs, timing, seeds, cast names and compiled prompts locally. Retain the v4 planning cache identity so identical project/model/variation/media settings reuse completed arc and shot checkpoints. Legacy storyboard generation remains unchanged. Live recovery not yet verified.
+
+## v0.7.4 — Offline recovery
+Find completed structured shot checkpoint sets without a Gemini key, model probe or matching original cache settings. Revalidate against current production and unlocked scene IDs, assemble a reviewable draft; never auto-apply. Older checkpoint files do not contain original timing or production metadata; recovery uses current timeline and requires explicit review. Disable redundant timeline creation and explain exact vocal duration mismatch and safe re-extraction. Live recovery and final CI pending.
