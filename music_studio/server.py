@@ -251,7 +251,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     def attach_artist(pid:str,data:dict):
         with lock:
             ensure_idle()
-            return artists.attach(project,pid,data["artist"])
+            return productions.refresh_artist(pid,data["artist"])["artist"]
 
     @app.get("/api/projects")
     def projects():
