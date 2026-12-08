@@ -93,6 +93,8 @@ class IdentityProfiles:
 
     def status(self,artist,references=None,key=None):
         profile=self.read(artist,key) if key else self.current(artist)
-        if profile is None: return {"configured":False}
+        if profile is None:
+            record=self.artists.read(artist)
+            return {"configured":False,"stale":bool(record.get("stale_identity_profile"))}
         current=references if references is not None else self.artists.read(artist)["references"]
         return {"configured":True,"stale":current!=profile["references"],"profile":public_profile(profile)}
