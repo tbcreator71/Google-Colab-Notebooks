@@ -11,7 +11,7 @@ from .queue import Cancelled
 
 VERSION="identity-assessment-v1"
 
-def evaluate(faces,profile,decision):
+def evaluate(faces,profile,decision,calibration=None):
     expectation=decision["expectation"]
     rows=[]
     for face in faces:
@@ -40,6 +40,13 @@ def evaluate(faces,profile,decision):
         # Descriptive bands only, inherited from prior LipSync experiment.
         # No PASS/FAIL until project-specific calibration is accepted.
         result["similarity_band"]="higher" if best>=.50 else "lower" if best<.42 else "borderline"
+    if calibration and result["reason"]=="uncalibrated_similarity" and expectation=="lead_required":
+        if best>=calibration["pass_score"]:
+            result.update(status="PASS",reason="calibrated_match",advisory=False)
+        elif best<calibration["fail_score"] and len(rows)==1 and decision["framing"] in ("closeup","extreme_closeup","medium"):
+            result.update(status="FAIL",reason="calibrated_mismatch",advisory=False)
+        else:
+            result.update(reason="calibrated_uncertain")
     return result
 
 class Assessments:
