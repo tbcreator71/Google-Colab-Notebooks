@@ -21,8 +21,9 @@ def classify(scene,artist_name):
     performers=scene.get("performers",[])
     if explicit!="auto": expectation,reason=explicit,"manual override"
     elif scene.get("mode")=="singing": expectation,reason="lead_required","singing scene"
-    elif any(mentions(x) for x in performers) or mentions(prompt): expectation,reason="lead_required","artist named"
+    elif any(mentions(x) for x in performers): expectation,reason="lead_required","artist listed"
     elif performers: expectation,reason="lead_absent","other performers listed"
+    elif mentions(prompt): expectation,reason="lead_required","artist named in prompt"
     else: expectation,reason="unknown","no explicit lead evidence"
     framing=normalize(scene.get("framing",""))
     if not framing: framing=normalize(prompt)
@@ -69,9 +70,9 @@ def resolve(project,pid,scene,config):
     # Explicit non-profile overrides remain authoritative; familiar default slot mappings
     # are treated as legacy director suggestions rather than deliberate custom overrides.
     defaults=config.get("references",{})
-    custom=[role for slot,role in sorted(overrides.items()) if role!=defaults.get(slot)]
+    custom=[role for slot,role in sorted(overrides.items()) if scene.get("identity_reference_override") or role!=defaults.get(slot)]
     for role in custom:
-        if expectation=="lead_absent" and (role in faces or purposes.get(role)=="body"):
+        if expectation=="lead_absent" and purposes.get(role) not in ("environment","supporting_performer"):
             raise ValueError("Lead-absent scene has explicit artist reference override: "+role)
         add(role,"original")
     if expectation in ("lead_required","lead_optional"):
@@ -83,7 +84,10 @@ def resolve(project,pid,scene,config):
         else:
             body=next((r for r,p in purposes.items() if p in ("body","wardrobe") and r!=primary),None)
             if body: add(body,"original")
-            elif len(entries)<2: add(primary,"original")
+            elif len(entries)<2:
+                # Preserve the existing full-body/default reference when its purpose is unknown.
+                fallback=next((r for r in defaults.values() if r!=primary and r in artist["references"] and r not in faces and purposes.get(r,"unknown")=="unknown"),primary)
+                add(fallback,"original")
     elif expectation=="lead_absent":
         for role,purpose in purposes.items():
             if purpose in ("environment","supporting_performer") and len(entries)<2: add(role,"original")
