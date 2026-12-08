@@ -43,3 +43,6 @@ Reusable production templates, cast and group editor, immutable identity snapsho
 
 ## v0.7.1 — Global direction hotfix
 Separate global planning request from scene-prose response instructions, enforce Gemini responseSchema for visual_arc/shots, report malformed response shape without dumping content, initialize proposal flags before model discovery. Previous fix commit passed CPU CI; dedicated regression tests added. Live Gemini validation pending. Existing production snapshots, media, model downloads and timings are unchanged. Reuse runtime with cells 8 (old), 1, 2, 7 (new).
+
+## v0.7.2 — Smaller planning requests and collapsible Studio
+Compact whole-song arc, six-scene shot checkpoints and six-scene prose batches. Optional media is sent once in the arc pass for structured productions, not repeated for each batch. Shared arc and cumulative coverage deficits guide shot batches. All main sections and scene cards are collapsible, with selection and edits retained. Smaller requests mitigate overload but cannot guarantee provider availability. Existing project media and production revisions are retained. Live validation pending.
