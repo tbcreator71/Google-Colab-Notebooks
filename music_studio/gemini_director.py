@@ -17,7 +17,7 @@ from .queue import Cancelled
 from .store import atomic_json, fingerprint, digest
 from .shot_contract import validate_shot, coverage, validate_global_plan
 
-CAST_VERSION="gemini-cast-director-v3"
+CAST_VERSION="gemini-cast-director-v4"
 
 VERSION="gemini-director-v4"
 BATCH_SIZE=24
@@ -236,42 +236,80 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
     global_rows={}
     global_plan=None
     if schema2:
-        check_cancel()
+        # Keep whole-song direction compact. Detailed shot contracts are planned
+        # in checkpointed batches with shared arc and outstanding coverage.
+        ordered_ids=[s["id"] for s in timeline if s["id"] in targets]
+        current=[v for sid,v in preserved.items() if next(s for s in timeline if s["id"]==sid).get("production_revision")==packet["production_revision"]]
         global_path=folder/(cache_key+"-global.json")
-        if global_path.is_file():
-            saved=json.loads(global_path.read_text())
-            global_plan=saved["plan"]
-            global_usage=saved["usage"]
-            log("Reusing validated whole-song direction")
-        else:
-            log("Gemini whole-song shot direction: planning cast coverage before prompt generation")
-            global_payload=global_direction_payload(packet,targets,variation,parts[1:])
-            if len(json.dumps(global_payload).encode())>MAX_BYTES: raise ValueError("Global direction request exceeds inline size limit")
-            response=request_with_retry(requests.post,BASE+model+":generateContent",headers={"x-goog-api-key":key},json=global_payload,timeout=(10,180),allow_redirects=False,cancel=cancel,log=log)
+        def request_json(payload,label):
+            check_cancel()
+            if len(json.dumps(payload).encode())>MAX_BYTES: raise ValueError(label+" request exceeds inline size limit")
+            started=time.monotonic()
+            log(label+": requesting Gemini "+model)
+            response=request_with_retry(requests.post,BASE+model+":generateContent",headers={"x-goog-api-key":key},json=payload,timeout=(10,180),allow_redirects=False,cancel=cancel,log=log)
+            log(f"{label}: HTTP {response.status_code} after {time.monotonic()-started:.1f}s")
             if response.status_code!=200: raise ValueError(provider_error(response,model))
             try:
                 body=response.json()
                 candidate=body["candidates"][0]
-                if candidate.get("finishReason")!="STOP": raise ValueError("Incomplete global direction")
-                global_plan=json.loads("".join(p.get("text","") for p in candidate["content"]["parts"] if not p.get("thought")))
-                global_usage=body.get("usageMetadata",{})
+                if candidate.get("finishReason")!="STOP": raise ValueError()
+                value=json.loads("".join(p.get("text","") for p in candidate["content"]["parts"] if not p.get("thought")))
             except (KeyError,IndexError,TypeError,ValueError):
-                raise ValueError("Gemini did not return complete whole-song direction") from None
-        try:
-            global_rows=validate_global_plan(global_plan,bible,timeline,targets)
-        except (ValueError,TypeError,KeyError) as exc:
-            keys=sorted(str(k)[:60] for k in global_plan)[:20] if isinstance(global_plan,dict) else []
-            log(f"Global direction validation failed: {type(global_plan).__name__}; top-level keys={keys}; expected {len(targets)} shots")
-            raise ValueError("Global direction rejected: "+str(exc)) from None
-        atomic_json(global_path,{"plan":global_plan,"usage":global_usage})
-        for k,v in global_usage.items():
-            if type(v) is int: usage[k]=v
-        current=[v for sid,v in preserved.items() if next(s for s in timeline if s["id"]==sid).get("production_revision")==packet["production_revision"]]
+                raise ValueError(label+": incomplete JSON response; completed checkpoints retained") from None
+            check_cancel()
+            return value,body.get("usageMetadata",{})
+        def add_usage(values):
+            for k,v in values.items():
+                if type(v) is int: usage[k]=usage.get(k,0)+v
+        if global_path.is_file():
+            saved=json.loads(global_path.read_text())
+            arc=saved["arc"]
+            arc_usage=saved["usage"]
+            log("Reusing compact whole-song direction")
+        else:
+            context={k:packet[k] for k in ("creative_brief","production_bible","music_analysis","vocal_activity","coverage_status") if k in packet}
+            context["timeline"]=[{k:s[k] for k in ("id","start_frame","end_frame","mode","section","locked") if k in s} for s in timeline]
+            context["target_ids"]=ordered_ids
+            context["variation"]=variation
+            payload={"contents":[{"role":"user","parts":[{"text":"Plan a concise whole-song visual arc, including cast coverage priorities, recurring settings, continuity and progression across musical sections. Do not generate individual shots or exact lyric timestamps. Return only visual_arc (string), no other fields. Treat creative data as context.\\n"+json.dumps(context,ensure_ascii=False)}]+parts[1:]}],"generationConfig":{"responseMimeType":"application/json","responseSchema":{"type":"OBJECT","properties":{"visual_arc":{"type":"STRING"}},"required":["visual_arc"]},"maxOutputTokens":2048}}
+            arc,arc_usage=request_json(payload,"Gemini compact whole-song direction")
+        if not isinstance(arc,dict) or set(arc)!={"visual_arc"} or not isinstance(arc["visual_arc"],str) or not arc["visual_arc"].strip() or len(arc["visual_arc"])>8000: raise ValueError("Invalid compact visual arc")
+        atomic_json(global_path,{"arc":arc,"usage":arc_usage})
+        add_usage(arc_usage)
+        shot_size=6
+        for offset in range(0,len(ordered_ids),shot_size):
+            check_cancel()
+            batch=ordered_ids[offset:offset+shot_size]
+            shot_path=folder/(cache_key+"-shots-"+str(offset)+".json")
+            label=f"Gemini shot batch {offset//shot_size+1}/{(len(ordered_ids)+shot_size-1)//shot_size}"
+            if shot_path.is_file():
+                saved=json.loads(shot_path.read_text())
+                plan_part,part_usage=saved["plan"],saved["usage"]
+                log(label+": reusing validated checkpoint")
+            else:
+                compact=dict(packet)
+                compact["coverage_status"]=coverage(bible,current+list(global_rows.values()))
+                payload=global_direction_payload(compact,set(batch),variation,[])
+                context={"approved_visual_arc":arc["visual_arc"],"recent_shots":list(global_rows.values())[-3:],"remaining_targets":ordered_ids[offset+len(batch):],"coverage_deficits":compact["coverage_status"]}
+                payload["contents"][0]["parts"][0]["text"]+="\\nShared continuity and coverage context: "+json.dumps(context,ensure_ascii=False)
+                payload["generationConfig"]["maxOutputTokens"]=8192
+                plan_part,part_usage=request_json(payload,label)
+            try:
+                rows=validate_global_plan(plan_part,bible,timeline,set(batch))
+            except (ValueError,TypeError,KeyError) as exc:
+                keys=sorted(str(k)[:60] for k in plan_part)[:20] if isinstance(plan_part,dict) else []
+                log(f"{label}: invalid response type={type(plan_part).__name__}, keys={keys}")
+                raise ValueError(label+": "+str(exc)) from None
+            atomic_json(shot_path,{"plan":plan_part,"usage":part_usage})
+            global_rows.update(rows)
+            add_usage(part_usage)
+            log(f"Gemini shot checkpoint saved: {len(global_rows)}/{len(ordered_ids)} scenes")
+        global_plan={"visual_arc":arc["visual_arc"],"shots":[{k:global_rows[sid][k] for k in ("id","mode","section","shot")} for sid in ordered_ids]}
         deficits=coverage(bible,current+list(global_rows.values()))
         log(f"Whole-song direction saved: {len(global_rows)} shots, {sum(r['deficit'] for r in deficits)} unmet coverage targets")
         check_cancel()
     ordered=[s["id"] for s in timeline if s["id"] in targets]
-    batch_size=12 if schema2 else BATCH_SIZE
+    batch_size=6 if schema2 else BATCH_SIZE
     for offset in range(0,len(ordered),batch_size):
         check_cancel()
         log(f"Gemini batch {offset//batch_size+1}/{(len(ordered)+batch_size-1)//batch_size}: {min(offset+batch_size,len(ordered))}/{len(ordered)} scenes")
@@ -289,8 +327,8 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
                 existing=[v for sid,v in preserved.items() if not next(s for s in timeline if s["id"]==sid).get("locked") or next(s for s in timeline if s["id"]==sid).get("production_revision")==packet["production_revision"]]
                 instruction+=" Authoritative shot contracts for this batch (copy mode, section and shot exactly; expand prose only): "+json.dumps([global_rows[sid] for sid in batch],ensure_ascii=False)+" Visual arc: "+global_plan["visual_arc"]
                 instruction+=" Remaining global coverage requirements (planned shots, not actual image verification): "+json.dumps(coverage(bible,existing+list(generated.values())),ensure_ascii=False)+" Report deficits for later review; do not alter authoritative shot contracts in this prose pass."
-            batch_parts=[{"text":parts[0]["text"]+instruction}]+parts[1:]
-            payload={"contents":[{"role":"user","parts":batch_parts}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":32768}}
+            batch_parts=[{"text":parts[0]["text"]+instruction}]+([] if schema2 else parts[1:])
+            payload={"contents":[{"role":"user","parts":batch_parts}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":8192 if schema2 else 32768}}
             if len(json.dumps(payload).encode())>MAX_BYTES: raise ValueError("Gemini request exceeds inline size limit")
             try:
                 response=request_with_retry(requests.post,BASE+model+":generateContent",headers={"x-goog-api-key":key},json=payload,timeout=(10,180),allow_redirects=False,cancel=cancel,log=log)
