@@ -65,4 +65,60 @@ class ProductionTests(unittest.TestCase):
         with self.assertRaises(ValueError): self.production.save(self.pid,b,row["revision"])
         self.assertEqual(self.production.current(self.pid),row)
 
+    def test_ensemble_compilation_and_cutaway(self):
+        from music_studio.prompt_compiler import resolve_production
+        from music_studio.shot_contract import coverage,validate_global_plan
+        b=self.production.draft(self.pid,"ensemble")
+        b["groups"]=[{"id":"dancers","name":"Dancers","count_min":6,"count_max":6,"role":"ensemble"}]
+        b["coverage"].append({"section":"*","subjects":["vocalist_a","dancers"],"shot_type":"wide","minimum":1})
+        saved=self.production.save(self.pid,b,None)
+        def slot(subject,count=1):
+            return dict(subject=subject,count=count,presence="required",position="center" if subject=="vocalist_a" else "stage sides",plane="midground",action="performing",visibility="full_body")
+        shot=dict(framing="wide",environment="performance_space",focus=["vocalist_a"],visible_cast=[slot(m["id"]) for m in b["cast"]]+[slot("dancers",6)],camera="eye level",depth_of_field="deep focus",motion="slow track",lip_sync_target="vocalist_a")
+        scene=dict(id="s1",start_frame=0,end_frame=125,mode="singing",shot=shot,production_revision=saved["revision"],image_prompt="Solo portrait")
+        compiled=resolve_production(self.project,self.pid,scene)
+        self.assertEqual(compiled["required_count"],11)
+        self.assertIn("6 Dancers",compiled["prompt"])
+        self.assertIn("Guitarist",compiled["prompt"])
+        self.assertNotIn("Solo portrait",compiled["prompt"])
+        self.assertEqual([e["subject"] for e in compiled["entries"]],["vocalist_a"])
+        self.assertEqual(coverage(saved["bible"],[scene])[-1]["deficit"],0)
+        cut={**scene,"mode":"cinematic","shot":{**shot,"focus":["drummer"],"visible_cast":[slot("drummer")],"lip_sync_target":None}}
+        result=resolve_production(self.project,self.pid,cut)
+        self.assertEqual(result["entries"],[])
+        self.assertNotIn("Artist One",result["prompt"])
+        self.assertIn("Drummer",result["prompt"])
+        plan={"visual_arc":"performance","shots":[{"id":"s1","mode":"singing","section":"chorus","shot":shot}]}
+        self.assertEqual(validate_global_plan(plan,saved["bible"],[scene],{"s1"})["s1"]["end_frame"],125)
+        plan["shots"][0]["shot"]={**shot,"framing":"extreme_closeup"}
+        with self.assertRaises(ValueError): validate_global_plan(plan,saved["bible"],[scene],{"s1"})
+
+    def test_duet_references_are_distinct(self):
+        from music_studio.prompt_compiler import resolve_production
+        b=self.production.draft(self.pid,"duet")
+        b["cast"][1].update(name="Artist Two",artist_id=self.b)
+        saved=self.production.save(self.pid,b,None)
+        shot=dict(framing="medium",environment=None,focus=["vocalist_a","vocalist_b"],camera="two shot",depth_of_field="deep",motion="steady",lip_sync_target=None,
+          visible_cast=[dict(subject=sid,presence="required",count=1,position=pos,plane="foreground",action="standing",visibility="upper_body") for sid,pos in (("vocalist_a","left"),("vocalist_b","right"))])
+        result=resolve_production(self.project,self.pid,dict(mode="cinematic",shot=shot,production_revision=saved["revision"]))
+        self.assertEqual(len(result["entries"]),2)
+        self.assertEqual(len({e["sha256"] for e in result["entries"]}),2)
+        self.assertIn("image 2 depicts Artist Two",result["prompt"])
+
+    def test_proposal_is_not_applied_and_cache_reused(self):
+        import json
+        from unittest.mock import patch,Mock
+        from music_studio.production_proposal import propose
+        b=self.production.draft(self.pid,"ensemble")
+        response=Mock(status_code=200)
+        response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(b)}]}}]}
+        with patch("music_studio.production_proposal.request_with_retry",return_value=response) as request:
+            with self.assertRaises(ValueError): propose(self.project,self.pid,"key","gemini-test",{},False)
+            first=propose(self.project,self.pid,"key","gemini-test",{"concept":"Concert","lyrics":"PRIVATE_LYRICS"},True,log=lambda _:None)
+            second=propose(self.project,self.pid,"key","gemini-test",{"concept":"Concert","lyrics":"PRIVATE_LYRICS"},True,log=lambda _:None)
+            self.assertEqual(first,second)
+            self.assertEqual(request.call_count,1)
+            self.assertNotIn("PRIVATE_LYRICS",json.dumps(request.call_args.kwargs["json"]))
+            self.assertIsNone(self.production.current(self.pid)["revision"])
+
 if __name__=="__main__": unittest.main()
