@@ -16,9 +16,55 @@ from .store import atomic_json, fingerprint, digest
 VERSION="gemini-director-v4"
 BATCH_SIZE=24
 MAX_TARGETS=240
-DEFAULT_MODEL="gemini-2.5-flash"
+DEFAULT_MODEL="gemini-3.5-flash-lite"
 BASE="https://generativelanguage.googleapis.com/v1beta/models/"
 MAX_BYTES=18*1024**2
+
+def list_models(key):
+    """Discover general-purpose Gemini text generation candidates; listing is not access proof."""
+    if not key: raise ValueError("Configure GEMINI_API_KEY")
+    models={}
+    token=None
+    seen=set()
+    for _ in range(20):
+        params={"pageSize":100}
+        if token: params["pageToken"]=token
+        try:
+            response=requests.get(BASE.rstrip("/"),headers={"x-goog-api-key":key},params=params,timeout=(10,30),allow_redirects=False)
+        except requests.RequestException:
+            raise ValueError("Gemini model discovery connection failed") from None
+        if response.status_code!=200: raise ValueError(f"Gemini model discovery HTTP {response.status_code}")
+        body=response.json()
+        for row in body.get("models",[]):
+            name=row.get("name","").removeprefix("models/")
+            if not re.fullmatch(r"gemini-[a-zA-Z0-9.-]{1,80}",name): continue
+            if "generateContent" not in row.get("supportedGenerationMethods",[]): continue
+            if any(x in name.lower() for x in ("-image","-tts","-live","-audio","embedding","-robotics","-computer-use","-2.5-")): continue
+            models[name]={"id":name,"label":row.get("displayName",name)}
+        token=body.get("nextPageToken")
+        if not token: break
+        if token in seen: raise ValueError("Repeated Gemini model page")
+        seen.add(token)
+    else: raise ValueError("Gemini model catalog exceeded pagination limit")
+    return sorted(models.values(),key=lambda m:(m["id"]!=DEFAULT_MODEL,m["id"]!="gemini-3.8-flash",m["id"]))
+
+def probe_model(key,model):
+    """Verify JSON generation with synthetic text only, before transmitting assets."""
+    if not isinstance(model,str) or not re.fullmatch(r"gemini-[a-zA-Z0-9.-]{1,80}",model): raise ValueError("Invalid Gemini model")
+    try:
+        response=requests.post(BASE+model+":generateContent",headers={"x-goog-api-key":key},
+            json={"contents":[{"parts":[{"text":"Return JSON: {\\\"ready\\\":true}"}]}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":1024}},
+            timeout=(10,60),allow_redirects=False)
+    except requests.RequestException:
+        raise ValueError("Gemini model check connection failed") from None
+    if response.status_code!=200: raise ValueError(f"Gemini model {model} failed availability check (HTTP {response.status_code}); choose another listed model. No project content sent.")
+    try:
+        parts=response.json()["candidates"][0]["content"]["parts"]
+        result=json.loads("".join(p.get("text","") for p in parts if not p.get("thought")))
+        if result.get("ready") is not True: raise ValueError()
+    except (ValueError,TypeError,KeyError,IndexError,AttributeError):
+        raise ValueError("Model did not return valid test JSON; no project content sent") from None
+    return True
 
 def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,consent=False,send_audio=False,send_references=False,cancel=None,log=lambda message: None):
     def check_cancel():
