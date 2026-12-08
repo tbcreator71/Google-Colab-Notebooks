@@ -23,6 +23,8 @@ from .local_director import preset
 from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_models, probe_model
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
+from .identity import FaceEngine
+from .identity_refs import IdentityProfiles
 from .telemetry import Telemetry
 from .native_proxy import install_native
 from .queue import Cancelled
@@ -61,6 +63,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     recovered=queue.recover()
     if recovered: logs.append(f"Recovered {recovered} interrupted queue items; rerun unfinished scenes to resume.")
     comfy.log=lambda message: logs.append(str(message))
+    profiles=IdentityProfiles(artists,FaceEngine(work/"identity-models",comfy.log))
 
     def config(pid):
         local=project.project(pid)/'generation.json'
@@ -178,6 +181,23 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         if not entry: raise HTTPException(404,"Reference not found")
         return FileResponse(artists.reference(artist,entry,role))
 
+    @app.get("/api/artists/{artist}/identity")
+    def artist_identity(artist:str):
+        with lock:
+            return profiles.status(artist)
+
+    @app.post("/api/artists/{artist}/identity")
+    def enroll_identity(artist:str,data:dict):
+        with lock:
+            ensure_idle()
+            if set(data)-{"primary","alternates","purposes"}: raise ValueError("Unknown enrollment fields")
+            primary=data.get("primary")
+            alternates=data.get("alternates",[])
+            purposes=data.get("purposes",{})
+            if not isinstance(primary,str) or not isinstance(alternates,list) or not all(isinstance(x,str) for x in alternates) or not isinstance(purposes,dict) or not all(isinstance(x,str) for x in purposes.values()):
+                raise ValueError("Invalid enrollment request")
+            return profiles.enroll(artist,primary,alternates,purposes)
+
     @app.get("/api/projects/{pid}/artist/status")
     def artist_status(pid:str):
         data=project.read(pid)
@@ -185,7 +205,8 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         if not identity: return {"attached":False,"references":[],"library_changed":False}
         current=artists.read(identity["id"])
         return {"attached":True,"references":artists.status(identity["id"],identity["references"]),
-                "library_changed":current["references"]!=identity["references"],
+                "library_changed":current["references"]!=identity["references"] or current.get("identity_profile")!=identity.get("identity_profile"),
+                "identity_profile":profiles.status(identity["id"],identity["references"],identity["identity_profile"]) if identity.get("identity_profile") else {"configured":False},
                 "library_references":artists.status(identity["id"],current["references"])}
 
     @app.post("/api/projects/{pid}/artist")
