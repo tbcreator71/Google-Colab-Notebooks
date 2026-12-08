@@ -26,10 +26,7 @@ class Pipeline:
         production=resolve_production(self.project,pid,scene)
         conditioning=(production or resolve_identity(self.project,pid,scene,config)) if kind=="image" else None
         if conditioning is not None:
-            variants=config.get("flux_variants",{})
-            count=str(len(conditioning["entries"]))
-            if count not in variants: raise ValueError("Identity-aware FLUX workflow unavailable; refresh generation configuration")
-            version=variants[count]
+            version=self.workflows.flux_variant(version,len(conditioning["entries"]),config.get("flux_variants",{}))
         record=self.workflows.load(mode,version)
         settings=config.get("settings",{}).get(mode,{})
         settings=dict(settings)
