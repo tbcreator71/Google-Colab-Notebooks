@@ -29,7 +29,9 @@ class MediaIntegration(unittest.TestCase):
         wave=waveform(self.master,100)
         self.assertEqual(len(wave["peaks"]),100)
         self.assertGreater(max(wave["peaks"][:50]),0.05)
-        self.assertEqual(max(wave["peaks"][50:]),0)
+        # Resampling filters can ring across the abrupt tone/silence boundary.
+        self.assertLess(max(wave["peaks"][50:51]),0.04)
+        self.assertLess(max(wave["peaks"][51:]),0.001)
         rows=suggest_modes(self.master,self.master,self.scenes)["scenes"]
         self.assertEqual([x["suggested_mode"] for x in rows],["singing","cinematic"])
 
