@@ -35,5 +35,16 @@ def readiness(root,comfy_root,inventory,verify_hashes=False,comfy=None):
         except Exception as exc:
             entry.update(status="error",error=str(exc))
         report["workflows"].append(entry)
+    if "flux" in defaults:
+        for count in range(5):
+            version=defaults.get("flux_variants",{}).get(str(count))
+            entry={"mode":"flux","reference_count":count,"version":version,"status":"ok"}
+            try:
+                if not version: raise ValueError("Missing FLUX variant")
+                record=registry.load("flux",version)
+                if sum(k.startswith("reference_") for k in record["bindings"])!=count: raise ValueError("Incorrect FLUX reference bindings")
+                registry.comfy.validate(record["graph"],check_assets=False)
+            except Exception as exc: entry.update(status="error",error=str(exc))
+            report["workflows"].append(entry)
     report["ready"]=bool(report["models"] and report["workflows"]) and all(x["status"]=="ok" for x in report["models"]+report["workflows"])
     return report
