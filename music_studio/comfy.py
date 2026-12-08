@@ -34,6 +34,8 @@ class Comfy:
 
     def request(self,method,path,**kwargs):
         r=self.http.request(method,self.base+path,timeout=30,**kwargs)
+        if not r.ok and path=="/prompt":
+            raise RuntimeError(f"ComfyUI prompt rejected (HTTP {r.status_code}): {r.text[:3000]}")
         r.raise_for_status()
         return r
 
@@ -62,7 +64,18 @@ class Comfy:
                     outputs=info[graph[source]["class_type"]].get("output",[])
                     if not 0<=index<len(outputs): raise ValueError(f"Node {key}.{field}: invalid output index {index}")
                 elif isinstance(expected,list):
-                    if not check_assets and node["class_type"] in ("LoadImage","LoadAudio") and field in ("image","audio"): continue
+                    if node["class_type"] in ("LoadImage","LoadAudio") and field in ("image","audio"):
+                        if not check_assets: continue
+                        # ComfyUI's dynamic choices can omit subfolders or be cached.
+                        # Verify the actual input file, not the UI dropdown enumeration.
+                        if isinstance(value,str) and value.startswith(("alina/","alina_")):
+                            root=(self.root/"input").resolve()
+                            path=(root/value).resolve()
+                            if not path.is_relative_to(root) or not path.is_file():
+                                raise ValueError(f"Node {key}.{field}: staged input missing: {value}")
+                            if not path.stat().st_size:
+                                raise ValueError(f"Node {key}.{field}: staged input empty: {value}")
+                            continue
                     if value not in expected: raise ValueError(f"Node {key}.{field}: unavailable choice {value!r}")
 
     def stage(self,source):
@@ -70,14 +83,18 @@ class Comfy:
         suffix=source.suffix.lower()
         if suffix not in (".png",".jpg",".jpeg",".webp",".wav",".flac",".mp3"):
             raise ValueError("Unsupported input type")
-        name="alina/"+digest(source)+suffix
+        checksum=digest(source)
+        # Built-in LoadImage enumerates top-level input files in some ComfyUI revisions.
+        name="alina_"+checksum+suffix
         target=self.root/"input"/name
         target.parent.mkdir(parents=True,exist_ok=True)
-        if not target.exists() or digest(target)!=digest(source):
+        if not target.exists() or digest(target)!=checksum:
             tmp=target.with_name(uuid.uuid4().hex+".partial")
             shutil.copyfile(source,tmp)
-            if digest(tmp)!=digest(source): raise IOError("Staging checksum mismatch")
+            if digest(tmp)!=checksum: raise IOError("Staging checksum mismatch")
             tmp.replace(target)
+        if not target.is_file() or digest(target)!=checksum:
+            raise IOError("Staged input verification failed: "+name)
         return name
 
     def idle(self):
