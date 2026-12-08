@@ -1,15 +1,15 @@
 """Opt-in real GPU smoke test. Uses an isolated local project and supplied identity references."""
 import argparse
 import json
-import tempfile
-import wave
-import math
-import struct
+import time
+import shutil
 import threading
 from pathlib import Path
 from .comfy import Comfy
 from .workflows import Workflows
 from .store import atomic_json, digest
+from .telemetry import Telemetry
+from .media import probe
 
 def smoke(root,comfy_root,work,references,vocals,modes=("flux","i2v","a2v")):
     root,work=Path(root),Path(work)
@@ -19,11 +19,16 @@ def smoke(root,comfy_root,work,references,vocals,modes=("flux","i2v","a2v")):
     registry=Workflows(root/"_workflows",comfy)
     if not comfy.idle(): raise RuntimeError("Stop Studio generation before running smoke test")
     cancel=threading.Event()
-    report={"results":[],"status":"running"}
+    telemetry=Telemetry(comfy_root,interval=0)
+    report={"results":[],"status":"running","hardware_before":telemetry.read()}
     atomic_json(work/"report.json",report)
     image=Path(references[0])
     try:
         for mode in modes:
+            report["active_mode"]=mode
+            atomic_json(work/"report.json",report)
+            started=time.monotonic()
+            print("GPU smoke stage: "+mode,flush=True)
             record=registry.load(mode,config[mode])
             values={"prompt":"A woman facing the camera, natural expression, soft cinematic lighting, stable framing","seed":42,"width":640 if mode=="flux" else 320,"height":384 if mode=="flux" else 192,"frames":49,"fps":25}
             assets={}
@@ -42,16 +47,24 @@ def smoke(root,comfy_root,work,references,vocals,modes=("flux","i2v","a2v")):
             graph,identity,node=registry.prepare(mode,config[mode],values,assets)
             comfy.unload()
             output=comfy.generate(graph,cancel,node,"image" if mode=="flux" else "video",timeout=1800)
-            import shutil
             saved=work/(mode+output.suffix)
             shutil.copyfile(output,saved)
-            if mode=="flux": image=saved
+            if mode=="flux":
+                from PIL import Image
+                with Image.open(saved) as im:
+                    dimensions=list(im.size)
+                    im.verify()
+                if dimensions!=[values["width"],values["height"]]: raise RuntimeError(f"Unexpected image dimensions: {dimensions}")
+                image=saved
+                media={"dimensions":dimensions}
             else:
-                from .media import probe
-                probe(saved,"v")
-            report["results"].append({"mode":mode,"file":str(saved),"sha256":digest(saved),"inputs":identity})
+                duration=probe(saved,"v")
+                if abs(float(duration)-49/25)>2/25: raise RuntimeError(f"Unexpected video duration: {duration}")
+                media={"duration_seconds":float(duration)}
+            report["results"].append({"mode":mode,"file":str(saved),"sha256":digest(saved),"inputs":identity,"media":media,"elapsed_seconds":round(time.monotonic()-started,2),"hardware":telemetry.read()})
             atomic_json(work/"report.json",report)
         report["status"]="complete"
+        report.pop("active_mode",None)
     except BaseException as exc:
         report.update(status="failed",error=str(exc))
         raise
