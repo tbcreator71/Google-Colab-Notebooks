@@ -1,6 +1,6 @@
 # Storyboard Director: implementation roadmap
 
-Status: M1 and M2 implemented; M3 local template route implemented. CPU suite (30 tests) passed at a21685f. v0.5.0 preview released; browser and GPU acceptance pending. Optional provider, semantic lyric alignment, robust selective replacement of legacy scenes, and M4 remain open. 2026-12-08. Baseline: Studio v0.4.6, branch Music_Video_Notebooks. This document governs the next development increments; preserve existing production behavior and artist/project assets. Do not edit the other notebook branches.
+Status: M1 and M2 implemented; M3 Gemini director implemented and CPU-tested (38 tests at df2f9cc). v0.5.1 preview. Live Gemini, browser, GPU acceptance and M4 remain open. Local template generation retired from API/UI by explicit user decision.
 
 ## 1. Objective and workflow
 
@@ -117,6 +117,10 @@ Each milestone commits code and tests on Music_Video_Notebooks, updates this pla
 ## Implementation checkpoint, 2026-12-08
 
 M1: director.py, API/UI exchange, split prompt bindings, revisions and tests. M2: music_analysis.py, cached RMS/onsets, conservative autocorrelation and suggested cuts; no exact beat or chorus detection. Analysis is bounded synchronous CPU work, not yet cancellable. M3: local_director.py and opt-in concert preset, draft preview/apply and selected-shot variation. Current FLUX graph still conditions on artist references for all shots. Existing timeline replacement is deliberately disabled in automatic segmentation. Optional LLM provider not implemented. Next: preserve legacy scene values exactly during selective regeneration, add effective prompt dependency tests, then optional provider with explicit consent and bounded requests.
+
+## Gemini migration checkpoint, 2026-12-08
+
+User selected Gemini as the sole automatic director, replacing local template generation. Local acoustic analysis and external JSON import remain. Configure GEMINI_API_KEY in Colab Secrets with notebook access. The secret is passed only to Studio through its process environment. Model defaults to gemini-2.5-flash, editable in UI; availability and free quota depend on the account and are not guaranteed. Explicit consent required for metadata/lyrics, with separate audio and reference image opt-ins. Inline request cap 18 MiB, up to eight compressed references, 24 target scenes per batch and 240 per job. Validated batch checkpoints persist; cancellation stops further batches, not an already submitted Google request. Completed compatible drafts can be recovered after restarting Studio. No automatic retry or model fallback. Tests use mocked provider responses, not live API calls. Full-song creative context and prior four shots are sent with each batch; dedicated whole-song continuity ledger and exact lyric alignment remain deferred. The old template module is retained only for preset data and historical compatibility, not exposed as a generation provider.
 
 ## 11. Scope decisions
 
