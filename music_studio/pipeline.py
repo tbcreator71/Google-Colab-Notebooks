@@ -44,7 +44,7 @@ class Pipeline:
                     if role in project_data["assets"]:
                         assets[key]=self.project.asset_path(pid,role)
                     elif role in artist.get("references",{}):
-                        assets[key]=Artists(self.project.root).reference(artist["id"],artist["references"][role])
+                        assets[key]=Artists(self.project.root).reference(artist["id"],artist["references"][role],role)
                     else: raise ValueError("Missing project or artist reference: "+role)
         else:
             if scene.get("keyframe_role"):
