@@ -1,5 +1,6 @@
 """Authenticated project API. Single-process development server."""
 import os
+import subprocess
 import secrets
 import threading
 import tempfile
@@ -258,6 +259,10 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     @app.get("/api/director/presets/{name}")
     def director_preset(name:str):
         return preset(name)
+
+    @app.get("/api/build")
+    def build_info():
+        return {"version":"0.5.4","revision":os.environ.get("ALINA_SOURCE_REVISION","unknown")}
 
     @app.get("/api/director/provider")
     def director_provider():
