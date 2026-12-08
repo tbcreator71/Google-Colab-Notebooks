@@ -25,6 +25,7 @@ from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .identity import FaceEngine
 from .identity_refs import IdentityProfiles
+from .identity_assessment import Assessments
 from .identity_policy import resolve as resolve_identity, classify as classify_identity
 from .telemetry import Telemetry
 from .native_proxy import install_native
@@ -64,7 +65,9 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     recovered=queue.recover()
     if recovered: logs.append(f"Recovered {recovered} interrupted queue items; rerun unfinished scenes to resume.")
     comfy.log=lambda message: logs.append(str(message))
-    profiles=IdentityProfiles(artists,FaceEngine(work/"identity-models",comfy.log))
+    face_engine=FaceEngine(work/"identity-models",comfy.log)
+    profiles=IdentityProfiles(artists,face_engine)
+    assessments=Assessments(project,face_engine,comfy.log)
 
     def config(pid):
         local=project.project(pid)/'generation.json'
@@ -509,12 +512,24 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             c=config(pid)
             return launch(pid,"export",lambda:pipeline.export(pid,c,height))
 
+    @app.post("/api/projects/{pid}/identity/assess")
+    def assess_keyframes(pid:str,data:dict):
+        with lock:
+            project.read(pid)
+            return launch(pid,"identity",lambda:assessments.run(pid,data.get("scenes"),queue.cancel_event))
+
     @app.get("/api/projects/{pid}/history")
     def result_history(pid:str):
         data=project.read(pid)
         rows=[]
         for scene in data["scenes"]:
             sid=identifier(scene["id"])
+            try:
+                assessment_context=assessments.context(pid,scene)
+                assessment_error=None
+            except (ValueError,OSError,KeyError) as exc:
+                assessment_context=None
+                assessment_error=str(exc)
             for kind in ("image","video"):
                 folder=project.project(pid)/"results"/sid/kind
                 versions=[]
@@ -524,7 +539,13 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                         if record["scene"]!=sid or record["kind"]!=kind or record["version"]!=manifest.parent.name: continue
                         if Path(record["file"]).name!=record["file"]: continue
                         if not (manifest.parent/record["file"]).is_file(): continue
-                        versions.append({"version":record["version"],"created_ns":record["created_ns"]})
+                        row={"version":record["version"],"created_ns":record["created_ns"]}
+                        if kind=="image":
+                            try:
+                                row["identity"]=assessments.cached(pid,record,assessment_context) if not assessment_error else {"status":"LEGACY_UNVERIFIED","reason":assessment_error}
+                            except (OSError,ValueError,KeyError) as exc:
+                                row["identity"]={"status":"LEGACY_UNVERIFIED","reason":str(exc)}
+                        versions.append(row)
                     except (OSError,ValueError,KeyError,TypeError): continue
                 versions.sort(key=lambda v:(v["created_ns"],v["version"]),reverse=True)
                 rows.append({"scene":sid,"kind":kind,"versions":versions,"override":data["selections"].get(sid+":"+kind)})
