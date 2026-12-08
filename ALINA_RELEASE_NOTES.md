@@ -40,3 +40,6 @@ CPU evaluation of existing image versions, cached evidence and history status. A
 
 ## v0.7.0 — Multi-artist production (C1–C4 initial release)
 Reusable production templates, cast and group editor, immutable identity snapshots, text-only Gemini production proposals, whole-song structured direction, cast-aware prompt compilation and reference selection. Legacy scenes retain their existing route; a saved production and newly generated structured storyboard activate the new pipeline. Prior UI/backend CI passed. Dedicated new ensemble/duet/proposal regression tests and live browser/GPU acceptance pending. Supporting text-only cast and exact performer counts are not yet visually verified. C5/C6 remain pending.
+
+## v0.7.1 — Global direction hotfix
+Separate global planning request from scene-prose response instructions, enforce Gemini responseSchema for visual_arc/shots, report malformed response shape without dumping content, initialize proposal flags before model discovery. Previous fix commit passed CPU CI; dedicated regression tests added. Live Gemini validation pending. Existing production snapshots, media, model downloads and timings are unchanged. Reuse runtime with cells 8 (old), 1, 2, 7 (new).
