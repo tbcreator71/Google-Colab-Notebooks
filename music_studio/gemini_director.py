@@ -15,6 +15,9 @@ from .director import HEADER_FIELDS, SCENE_FIELDS, roles, effective_prompt
 from .artists import Artists
 from .queue import Cancelled
 from .store import atomic_json, fingerprint, digest
+from .shot_contract import validate_shot, coverage
+
+CAST_VERSION="gemini-cast-director-v1"
 
 VERSION="gemini-director-v4"
 BATCH_SIZE=24
@@ -128,6 +131,12 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
     if type(send_audio) is not bool or type(send_references) is not bool: raise ValueError("Invalid media consent")
     packet=director.packet(pid)
     timeline=packet["existing_timeline"]
+    bible=packet.get("production_bible")
+    schema2=packet["schema_version"]==2
+    fields=SCENE_FIELDS|({"shot"} if schema2 else set())
+    method=CAST_VERSION if schema2 else VERSION
+    def empty_shot():
+        return {"framing":"wide","environment":None,"focus":[],"visible_cast":[],"camera":"","depth_of_field":"","motion":"","lip_sync_target":None}
     ids={s["id"] for s in timeline}
     if selected is not None and (not isinstance(selected,list) or not selected or any(not isinstance(s,str) or s not in ids for s in selected)): raise ValueError("Invalid selected scenes")
     targets={s["id"] for s in timeline if not s.get("locked") and (selected is None or s["id"] in selected)}
@@ -146,6 +155,13 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             framing=scene.get("framing",""),camera_motion=scene.get("camera_motion",""),
             emotion=scene.get("emotion",""),performers=scene.get("performers",[]),
             seed=scene["seed"],references=scene.get("references",{}))
+        if schema2:
+            if scene.get("locked"):
+                preserved[scene["id"]]["shot"]=scene.get("shot",empty_shot())
+            else:
+                if scene.get("production_revision")!=packet["production_revision"] or not scene.get("shot"):
+                    raise ValueError("Convert all unlocked scenes to the current production bible before selective regeneration")
+                preserved[scene["id"]]["shot"]=copy.deepcopy(scene["shot"])
         # Nonselected legacy rows cannot be round-tripped exactly by the full import schema.
         if not scene.get("locked") and any(k not in scene for k in SCENE_FIELDS):
             raise ValueError("Selective regeneration requires a complete imported storyboard")
@@ -162,7 +178,7 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             refs.append((role,path,digest(path)))
         if not refs: raise ValueError("No reference images attached to project")
         if len(refs)>8: raise ValueError("At most eight reference images can be sent in one request")
-    cache_key=fingerprint({"version":VERSION,"model":model,"packet":packet,"variation":variation,"targets":sorted(targets),"audio":send_audio,"references":[(role,sha) for role,_,sha in refs]})
+    cache_key=fingerprint({"version":method,"model":model,"packet":packet,"variation":variation,"targets":sorted(targets),"audio":send_audio,"references":[(role,sha) for role,_,sha in refs]})
     folder=director.project.project(pid)/"gemini-drafts"
     path=folder/(cache_key+".json")
     if path.exists():
@@ -193,10 +209,11 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
     generated={}
     usage={}
     ordered=[s["id"] for s in timeline if s["id"] in targets]
-    for offset in range(0,len(ordered),BATCH_SIZE):
+    batch_size=12 if schema2 else BATCH_SIZE
+    for offset in range(0,len(ordered),batch_size):
         check_cancel()
-        log(f"Gemini batch {offset//BATCH_SIZE+1}/{(len(ordered)+BATCH_SIZE-1)//BATCH_SIZE}: {min(offset+BATCH_SIZE,len(ordered))}/{len(ordered)} scenes")
-        batch=ordered[offset:offset+BATCH_SIZE]
+        log(f"Gemini batch {offset//batch_size+1}/{(len(ordered)+batch_size-1)//batch_size}: {min(offset+batch_size,len(ordered))}/{len(ordered)} scenes")
+        batch=ordered[offset:offset+batch_size]
         batch_path=folder/(cache_key+"-batch-"+str(offset)+".json")
         if batch_path.exists():
             log("Reusing validated Gemini batch")
@@ -206,6 +223,9 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
         else:
             # Whole-song context is retained; expand bounded groups sequentially.
             instruction=" Return the same JSON envelope, but scenes must contain only these target IDs: "+json.dumps(batch)+". Keep boundaries unchanged. Maintain continuity with prior generated shots: "+json.dumps(list(generated.values())[-4:],ensure_ascii=False)
+            if schema2:
+                existing=[v for sid,v in preserved.items() if not next(s for s in timeline if s["id"]==sid).get("locked") or next(s for s in timeline if s["id"]==sid).get("production_revision")==packet["production_revision"]]
+                instruction+=" Remaining global coverage requirements (planned shots, not actual image verification): "+json.dumps(coverage(bible,existing+list(generated.values())),ensure_ascii=False)+" Prioritize unmet requirements in suitable remaining scenes, respecting music sections and framing. Do not put unrelated performers into a close-up just to meet coverage."
             batch_parts=[{"text":parts[0]["text"]+instruction}]+parts[1:]
             payload={"contents":[{"role":"user","parts":batch_parts}],"generationConfig":{"responseMimeType":"application/json","maxOutputTokens":32768}}
             if len(json.dumps(payload).encode())>MAX_BYTES: raise ValueError("Gemini request exceeds inline size limit")
@@ -231,11 +251,12 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             raise ValueError("Gemini changed storyboard header")
         rows={}
         for row in plan["scenes"]:
-            if not isinstance(row,dict) or set(row)!=SCENE_FIELDS or not isinstance(row["id"],str) or row["id"] not in batch or row["id"] in rows:
+            if not isinstance(row,dict) or set(row)!=fields or not isinstance(row["id"],str) or row["id"] not in batch or row["id"] in rows:
                 raise ValueError("Gemini returned unexpected or duplicate scene")
             original=next(s for s in timeline if s["id"]==row["id"])
             if any(row[k]!=original[k] or type(row[k]) is not int for k in ("start_frame","end_frame")):
                 raise ValueError("Gemini changed scene boundaries")
+            if schema2: validate_shot(row["shot"],bible,row["mode"])
             rows[row["id"]]=row
         if set(rows)!=set(batch): raise ValueError("Gemini omitted target scenes")
         # Validate each batch against a full temporary envelope using safe placeholders for future shots.
@@ -244,6 +265,8 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             sid=scene["id"]
             if sid not in preserved and sid not in generated and sid not in rows:
                 placeholders[sid]=dict(id=sid,start_frame=scene["start_frame"],end_frame=scene["end_frame"],mode="cinematic",section="",image_prompt="Pending batch",video_prompt="Pending batch",framing="",camera_motion="",emotion="",performers=[],seed=0,references={})
+        if schema2:
+            for row in placeholders.values(): row["shot"]=empty_shot()
         combined={**placeholders,**preserved,**generated,**rows}
         director.validate(pid,{**plan,"scenes":[combined[s["id"]] for s in timeline]})
         atomic_json(batch_path,{"plan":plan,"usage":batch_usage})
@@ -254,7 +277,11 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
             if type(v) is int: usage[k]=usage.get(k,0)+v
     plan["scenes"]=[generated[s["id"]] if s["id"] in targets else preserved[s["id"]] for s in timeline]
     director.validate(pid,plan)
-    record={"plan":plan,"method":VERSION,"model":model,"cache_key":cache_key,"audio_sent":send_audio,"reference_roles_sent":[role for role,_,_ in refs],"usage":usage}
+    record={"plan":plan,"method":method,"model":model,"cache_key":cache_key,"audio_sent":send_audio,"reference_roles_sent":[role for role,_,_ in refs],"usage":usage}
+    if schema2:
+        record["coverage"]=director.preview(pid,plan)["coverage"]
+        deficits=sum(r["deficit"] for r in record["coverage"])
+        log(f"Global planned coverage: {deficits} outstanding requested shots; review before generation.")
     folder.mkdir(exist_ok=True)
     atomic_json(path,record)
     return record
