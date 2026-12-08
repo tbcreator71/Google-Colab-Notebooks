@@ -15,6 +15,7 @@ from .comfy import Comfy
 from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline
+from .director import Director, Conflict, revision
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .telemetry import Telemetry
@@ -26,6 +27,7 @@ from collections import deque
 def create_app(root,work,comfy_root,password):
     if len(password)<16: raise ValueError("Require a password of at least 16 characters")
     project=Project(root)
+    director=Director(project)
     artists=Artists(root)
     work=Path(work); work.mkdir(parents=True,exist_ok=True)
     telemetry=Telemetry(work)
@@ -87,6 +89,11 @@ def create_app(root,work,comfy_root,password):
         response.headers["X-Content-Type-Options"]="nosniff"
         response.headers["Cache-Control"]="no-store"
         return response
+
+    @app.exception_handler(Conflict)
+    async def stale(request,exc):
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"detail":str(exc)},409)
 
     @app.exception_handler(ValueError)
     async def invalid(request,exc):
@@ -220,6 +227,48 @@ def create_app(root,work,comfy_root,password):
             seconds=float(data.get("seconds",5))
             if not .5<=seconds<=60: raise ValueError("Scene length must be .5–60 seconds")
             return project.initialize_timeline(pid,seconds)
+
+    @app.get("/api/projects/{pid}/creative-brief")
+    def creative_brief(pid:str):
+        return director.brief(pid)
+
+    @app.post("/api/projects/{pid}/creative-brief")
+    def save_creative_brief(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            return director.save_brief(pid,data)
+
+    @app.get("/api/projects/{pid}/director/packet")
+    def planning_packet(pid:str):
+        with lock:
+            ensure_idle()
+            return director.packet(pid)
+
+    @app.post("/api/projects/{pid}/director/import-preview")
+    def preview_storyboard(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            return director.preview(pid,data)
+
+    @app.post("/api/projects/{pid}/director/import-apply")
+    def apply_storyboard(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            scenes=director.apply(pid,data)
+            return {"scenes":scenes,"base_revision":revision(project.read(pid))}
+
+    @app.get("/api/projects/{pid}/director/revisions")
+    def storyboard_revisions(pid:str):
+        with lock:
+            return {"base_revision":revision(project.read(pid)),"revisions":director.revisions(pid)}
+
+    @app.post("/api/projects/{pid}/director/restore")
+    def restore_storyboard(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            if set(data)!={"version","base_revision"}: raise ValueError("Invalid restore request")
+            scenes=director.restore(pid,data["version"],data["base_revision"])
+            return {"scenes":scenes,"base_revision":revision(project.read(pid))}
 
     @app.get("/api/projects/{pid}/queue/{kind}")
     def status(pid:str,kind:str):
