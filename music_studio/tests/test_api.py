@@ -35,6 +35,17 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.get("/api/health")["status"],"ok")
         self.assertIn("disk_free",self.get("/api/telemetry"))
 
+    def test_configured_short_password(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp)
+            with TestClient(create_app(root/"projects",root/"work",root/"comfy","test123")) as client:
+                self.assertEqual(client.get("/api/projects",auth=("studio","test123")).status_code,200)
+                self.assertEqual(client.get("/api/projects",auth=("studio","wrong")).status_code,401)
+                self.assertEqual(client.get("/api/projects").status_code,401)
+            for value in ("","   ",None):
+                with self.assertRaises(ValueError):
+                    create_app(root/"projects",root/"work",root/"comfy",value)
+
     def test_project_audio_artist_and_timeline(self):
         p=self.post("/api/projects",json={"name":"Test song"})
         base="/api/projects/"+p["id"]
