@@ -1,0 +1,99 @@
+"""CPU-only end-to-end director API tests."""
+import copy
+import io
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from fastapi.testclient import TestClient
+from music_studio.server import create_app
+from music_studio.director import effective_prompt
+
+class DirectorTests(unittest.TestCase):
+    def setUp(self):
+        tmp=tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root=Path(tmp.name)
+        self.client=TestClient(create_app(root/"projects",root/"work",root/"comfy","director-test-password"))
+        self.addCleanup(self.client.close)
+        self.auth=("studio","director-test-password")
+        p=self.post("/api/projects",{"name":"Director test"})
+        self.base="/api/projects/"+p["id"]
+        b=io.BytesIO()
+        with wave.open(b,"wb") as w:
+            w.setnchannels(1);w.setsampwidth(2);w.setframerate(8000)
+            w.writeframes(bytes(32000))
+        for role in ("master","vocals"):
+            r=self.client.post(self.base+"/assets/"+role,auth=self.auth,files={"file":("song.wav",b.getvalue(),"audio/wav")})
+            self.assertEqual(r.status_code,200,r.text)
+        self.original=self.post(self.base+"/timeline",{"seconds":1})
+
+    def post(self,path,data,status=200):
+        r=self.client.post(path,auth=self.auth,json=data)
+        self.assertEqual(r.status_code,status,r.text[:600])
+        return r.json()
+
+    def get(self,path):
+        r=self.client.get(path,auth=self.auth)
+        self.assertEqual(r.status_code,200,r.text[:600])
+        return r.json()
+
+    def plan(self):
+        p=self.get(self.base+"/director/packet")
+        result={k:p[k] for k in ("schema_version","project_id","master_sha256","base_revision","fps","total_frames")}
+        result["scenes"]=[dict(id=s["id"],start_frame=s["start_frame"],end_frame=s["end_frame"],
+            mode="singing" if i else "cinematic",section="verse",image_prompt="Stage portrait",
+            video_prompt="Slow camera movement",framing="medium",camera_motion="slow",
+            emotion="longing",performers=["ALINA"],seed=i+42,references={})
+            for i,s in enumerate(p["existing_timeline"])]
+        return result
+
+    def test_roundtrip_restore_and_stale(self):
+        lyrics="رَغْمَ الفِرَاقِ"
+        self.post(self.base+"/creative-brief",{"concept":"Arena rock","lyrics":lyrics})
+        self.assertEqual(self.get(self.base+"/creative-brief")["lyrics"],lyrics)
+        plan=self.plan()
+        self.assertEqual(self.get(self.base+"/director/packet")["total_frames"],50)
+        preview=self.post(self.base+"/director/import-preview",plan)
+        self.assertEqual(preview["scene_count"],2)
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+        result=self.post(self.base+"/director/import-apply",plan)
+        scene=result["scenes"][0]
+        self.assertEqual(effective_prompt(scene,"image"),"Stage portrait")
+        self.assertEqual(effective_prompt(scene,"video"),"Slow camera movement")
+        self.post(self.base+"/director/import-apply",plan,409)
+        revisions=self.get(self.base+"/director/revisions")
+        self.post(self.base+"/director/restore",{"version":revisions["revisions"][0]["id"],"base_revision":revisions["base_revision"]})
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+
+    def test_invalid_is_atomic(self):
+        plan=self.plan()
+        for change in (
+            lambda p:p.update(master_sha256="wrong"),
+            lambda p:p.update(project_id="other"),
+            lambda p:p["scenes"][1].update(start_frame=24),
+            lambda p:p["scenes"][0].update(references={"reference_1":"missing"}),
+            lambda p:p["scenes"][0].update(video_prompt=""),
+            lambda p:p["scenes"][0].update(graph={}),
+            lambda p:p["scenes"][0].update(seed=True),
+        ):
+            bad=copy.deepcopy(plan);change(bad)
+            self.post(self.base+"/director/import-apply",bad,400)
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+        self.assertEqual(self.get(self.base+"/director/revisions")["revisions"],[])
+
+    def test_locked_and_legacy(self):
+        scenes=copy.deepcopy(self.original)
+        scenes[0].update(locked=True,prompt="Keep me",mode="cinematic")
+        self.post(self.base+"/timeline",{"scenes":scenes})
+        result=self.post(self.base+"/director/import-apply",self.plan())["scenes"]
+        self.assertEqual(result[0],scenes[0])
+        self.assertEqual(effective_prompt(result[0],"image"),"Keep me")
+        self.assertEqual(effective_prompt(result[0],"video"),"Keep me")
+        self.assertEqual(result[1]["video_prompt"],"Slow camera movement")
+
+    def test_auth(self):
+        self.assertEqual(self.client.get(self.base+"/director/packet").status_code,401)
+        self.assertEqual(self.client.post(self.base+"/director/import-apply",json={}).status_code,401)
+
+if __name__=="__main__": unittest.main()
