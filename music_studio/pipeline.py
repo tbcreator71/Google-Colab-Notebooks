@@ -15,6 +15,7 @@ class Pipeline:
         self.work=Path(work)
 
     def plan(self,pid,scene,kind,config,tmp):
+        if self.queue.cancel_event.is_set(): raise Cancelled()
         if kind=="video" and scene["mode"] not in ("singing","cinematic"): raise ValueError("Classify scene "+scene["id"]+" first")
         mode="flux" if kind=="image" else {"singing":"a2v","cinematic":"i2v"}[scene["mode"]]
         if mode not in config: raise ValueError("Missing registered workflow: "+mode)
@@ -86,4 +87,5 @@ class Pipeline:
     def export(self,pid,config,height):
         with tempfile.TemporaryDirectory(dir=self.work) as tmp:
             jobs=self.jobs(pid,"video",config,tmp)
+            if self.queue.cancel_event.is_set(): raise Cancelled()
             return self.project.export(pid,{j["scene"]:j["inputs"] for j in jobs},self.work,height)
