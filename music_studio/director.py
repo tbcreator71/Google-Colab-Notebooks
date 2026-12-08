@@ -5,6 +5,8 @@ import time
 import uuid
 from .store import atomic_json, fingerprint, identifier, validate_timeline
 from .media import master_frames, segment
+from .production import Productions
+from .shot_contract import validate_shot, coverage, instructions as shot_instructions
 from .music_analysis import analyze, suggest_timeline, compact_summary
 
 BRIEF_FIELDS={"concept","setting","wardrobe","hair_makeup","lighting","cast","props","camera","continuity","exclusions","emotional_arc","lyrics"}
@@ -21,7 +23,9 @@ def effective_prompt(scene,kind):
     return scene.get("image_prompt" if kind=="image" else "video_prompt") or scene.get("prompt","")
 
 def revision(data):
-    return fingerprint({k:data.get(k) for k in ("id","assets","artist","scenes","visual_direction","production_revision")})
+    fields={k:data.get(k) for k in ("id","assets","artist","scenes","visual_direction")}
+    if data.get("production_revision"): fields["production_revision"]=data["production_revision"]
+    return fingerprint(fields)
 
 def roles(data):
     available={k for k,v in data.get("assets",{}).items() if v["file"].lower().endswith((".png",".jpg",".jpeg",".webp"))}
@@ -56,11 +60,19 @@ class Director:
         analysis=analyze(self.project,pid)
         summary=compact_summary(analysis,scenes)
         activity={"method":analysis["version"],"scenes":[{"scene":r["scene"],"activity":r["vocal_activity"],"suggested_mode":("unclassified" if r["vocal_activity"] is None else "singing" if r["vocal_activity"]>=.25 else "cinematic")} for r in summary["scenes"]]}
-        return {"schema_version":1,"project_id":pid,"master_sha256":data["assets"]["master"]["sha256"],
+        packet={"schema_version":1,"project_id":pid,"master_sha256":data["assets"]["master"]["sha256"],
                 "base_revision":revision(data),"fps":25,"total_frames":total,
                 "creative_brief":self.brief(pid),"available_reference_roles":roles(data),
                 "existing_timeline":scenes,"vocal_activity":activity,"music_analysis":summary,
                 "instructions":"Return a JSON object with exactly schema_version, project_id, master_sha256, base_revision, fps, total_frames, scenes. Copy header values unchanged. Keep all existing scene IDs and frame boundaries. For every scene provide id,start_frame,end_frame,mode (singing or cinematic),section,image_prompt,video_prompt,framing,camera_motion,emotion,performers (list of names),seed (integer 0..2147483647),references (object mapping reference_1..reference_4 to available role names). Preserve locked scenes; they will be retained by Studio. Use the complete creative brief and adjacent scenes for continuity. Image prompts describe the still composition; video prompts describe movement and singing. Vocal activity is an estimate, not exact lyric alignment. Return JSON only. Do not invent timing evidence."}
+        if data.get("production_revision"):
+            production=Productions(self.project).current(pid)
+            packet["schema_version"]=2
+            packet["production_bible"]=production["bible"]
+            packet["production_revision"]=production["revision"]
+            packet["instructions"]+=" "+shot_instructions(production["bible"])
+            packet["coverage_status"]=coverage(production["bible"],[s for s in scenes if s.get("production_revision")==production["revision"]])
+        return packet
 
     def analyze(self,pid,target=5,minimum=3,maximum=7):
         data=self.project.read(pid)
@@ -82,7 +94,9 @@ class Director:
     def validate(self,pid,plan):
         data=self.project.read(pid)
         if not isinstance(plan,dict) or set(plan)!=HEADER_FIELDS: raise ValueError("Invalid storyboard envelope")
-        if type(plan["schema_version"]) is not int or plan["schema_version"]!=1: raise ValueError("Unsupported storyboard schema")
+        schema=2 if data.get("production_revision") else 1
+        if type(plan["schema_version"]) is not int or plan["schema_version"]!=schema: raise ValueError("Unsupported storyboard schema")
+        production=Productions(self.project).current(pid) if schema==2 else None
         if plan["project_id"]!=pid: raise ValueError("Storyboard belongs to another project")
         if plan["master_sha256"]!=data["assets"].get("master",{}).get("sha256"): raise ValueError("Master song mismatch")
         if plan["base_revision"]!=revision(data): raise Conflict("Project changed; export a fresh planning packet")
@@ -95,7 +109,8 @@ class Director:
         allowed_roles=set(roles(data))
         clean=[]
         for row in scenes:
-            if not isinstance(row,dict) or set(row)!=SCENE_FIELDS: raise ValueError("Invalid scene fields")
+            expected=SCENE_FIELDS|({"shot"} if schema==2 else set())
+            if not isinstance(row,dict) or set(row)!=expected: raise ValueError("Invalid scene fields")
             sid=identifier(row["id"])
             if row["mode"] not in ("singing","cinematic"): raise ValueError("Invalid scene mode: "+sid)
             if type(row["seed"]) is not int or not 0<=row["seed"]<=2147483647: raise ValueError("Invalid seed: "+sid)
@@ -113,7 +128,12 @@ class Director:
                 if key not in {"reference_1","reference_2","reference_3","reference_4"} or not isinstance(role,str) or role not in allowed_roles: raise ValueError("Unknown reference role")
             old=previous.get(sid,{})
             if old.get("locked"): clean.append(copy.deepcopy(old))
-            else: clean.append({**old,**copy.deepcopy(row),"prompt":row["image_prompt"]})
+            else:
+                merged={**old,**copy.deepcopy(row),"prompt":row["image_prompt"]}
+                if schema==2:
+                    validate_shot(row["shot"],production["bible"],row["mode"])
+                    merged["production_revision"]=production["revision"]
+                clean.append(merged)
         validate_timeline(scenes,total)
         validate_timeline(clean,total)
         if previous and [(s["id"],s["start_frame"],s["end_frame"]) for s in scenes]!=[(s["id"],s["start_frame"],s["end_frame"]) for s in data["scenes"]]:
@@ -123,10 +143,14 @@ class Director:
     def preview(self,pid,plan):
         data,clean=self.validate(pid,plan)
         old={s["id"]:s for s in data["scenes"]}
-        return {"scene_count":len(clean),"changed":[s["id"] for s in clean if s!=old.get(s["id"])],
+        result={"scene_count":len(clean),"changed":[s["id"] for s in clean if s!=old.get(s["id"])],
                 "locked":[s["id"] for s in clean if s.get("locked")],
                 "singing":sum(s["mode"]=="singing" for s in clean),
                 "cinematic":sum(s["mode"]=="cinematic" for s in clean),"scenes":clean}
+        if data.get("production_revision"):
+            production=Productions(self.project).current(pid)
+            result["coverage"]=coverage(production["bible"],[s for s in clean if s.get("production_revision")==production["revision"]])
+        return result
 
     def snapshot(self,pid,data):
         folder=self.project.project(pid)/"director-revisions"
