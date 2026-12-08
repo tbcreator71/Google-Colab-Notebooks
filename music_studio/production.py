@@ -73,7 +73,7 @@ class Productions:
         b["title"]=data["name"]
         return b
 
-    def validate(self,pid,b):
+    def validate(self,pid,b,refresh_artists=()):
         data=self.project.read(pid)
         if not isinstance(b,dict) or set(b)!=FIELDS or type(b["schema_version"]) is not int or b["schema_version"]!=SCHEMA: raise ValueError("Invalid production bible schema")
         b=copy.deepcopy(b)
@@ -96,7 +96,7 @@ class Productions:
                 identifier(aid)
                 if aid not in snapshots:
                     # Preserve the already attached artist snapshot rather than silently updating it.
-                    record=previous.get(aid) or (data.get("artist") if data.get("artist",{}).get("id")==aid else self.artists.read(aid))
+                    record=self.artists.read(aid) if aid in refresh_artists else previous.get(aid) or (data.get("artist") if (data.get("artist") or {}).get("id")==aid else self.artists.read(aid))
                     refs=record["references"]
                     for role,entry in refs.items(): self.artists.reference(aid,entry,role)
                     snapshot={"id":aid,"name":record["name"],"references":refs}
@@ -152,10 +152,10 @@ class Productions:
         if row.get("revision")!=key or fingerprint({k:v for k,v in row.items() if k!="revision"})!=key: raise ValueError("Production revision integrity mismatch")
         return row
 
-    def save(self,pid,bible,base_revision):
+    def save(self,pid,bible,base_revision,refresh_artists=()):
         data=self.project.read(pid)
         if base_revision!=data.get("production_revision"): raise ValueError("Production changed; reload before saving")
-        b,snapshots,project_references=self.validate(pid,bible)
+        b,snapshots,project_references=self.validate(pid,bible,refresh_artists)
         row={"bible":b,"artist_snapshots":snapshots,"project_references":project_references}
         key=fingerprint(row)
         row["revision"]=key
@@ -165,3 +165,56 @@ class Productions:
         data["production_revision"]=key
         atomic_json(self.project.project(pid)/"project.json",data)
         return row
+
+
+    def refresh_artist(self,pid,aid):
+        """Explicitly refresh artist identity without replanning or rewriting old revisions."""
+        from .shot_contract import validate_shot
+        from .director import Director
+        data=self.project.read(pid)
+        record=self.artists.read(aid)
+        refs=record["references"]
+        if not refs: raise ValueError("Artist has no references")
+        for role,entry in refs.items(): self.artists.reference(aid,entry,role)
+        snapshot={"id":aid,"name":record["name"],"references":refs}
+        if record.get("identity_profile"):
+            profile=IdentityProfiles(self.artists,None).read(aid,record["identity_profile"])
+            if profile["references"]!=refs: raise ValueError("Re-enroll artist after replacing references")
+            snapshot["identity_profile"]=record["identity_profile"]
+        revisions={s["production_revision"] for s in data["scenes"] if s.get("production_revision") and not s.get("locked")}
+        if data.get("production_revision"): revisions.add(data["production_revision"])
+        mapping={}
+        pending={}
+        for key in revisions:
+            old=self.load(pid,key)
+            if aid not in old["artist_snapshots"]: continue
+            new=copy.deepcopy(old)
+            new.pop("revision")
+            new["artist_snapshots"][aid]=copy.deepcopy(snapshot)
+            for m in new["bible"]["cast"]:
+                if m.get("artist_id")==aid: ids(m.get("reference_roles",[]),set(refs))
+            replacement=fingerprint(new)
+            new["revision"]=replacement
+            pending[replacement]=new
+            mapping[key]=replacement
+        scenes=copy.deepcopy(data["scenes"])
+        changed=[]
+        for scene in scenes:
+            key=scene.get("production_revision")
+            if scene.get("locked") or key not in mapping: continue
+            replacement=mapping[key]
+            validate_shot(scene["shot"],pending[replacement]["bible"],scene["mode"])
+            if key!=replacement:
+                scene["production_revision"]=replacement
+                changed.append(scene["id"])
+        attached=data.get("artist")
+        if attached and attached["id"]!=aid and not mapping: raise ValueError("Artist is not used by this project")
+        Director(self.project).snapshot(pid,data)
+        folder=self.project.project(pid)/"production-revisions"
+        folder.mkdir(exist_ok=True)
+        for key,row in pending.items(): atomic_json(folder/(key+".json"),row)
+        if not attached or attached["id"]==aid: data["artist"]=snapshot
+        if data.get("production_revision") in mapping: data["production_revision"]=mapping[data["production_revision"]]
+        data["scenes"]=scenes
+        atomic_json(self.project.project(pid)/"project.json",data)
+        return {"artist":snapshot,"production_revision":data.get("production_revision"),"updated_scenes":changed,"locked_scenes":[s["id"] for s in scenes if s.get("locked")],"revisions":mapping}
