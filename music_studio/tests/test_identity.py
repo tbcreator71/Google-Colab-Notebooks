@@ -79,4 +79,31 @@ class EnrollmentTests(unittest.TestCase):
             self.assertEqual(graph["8"]["inputs"]["steps"],4)
             self.assertIn(node,graph)
 
+    def test_advisory_identity_assessment(self):
+        from music_studio.identity_assessment import evaluate,Assessments
+        from music_studio.store import atomic_json
+        self.profiles.enroll(self.artist,"reference_1")
+        project=Project(self.root)
+        pid=project.create("song")
+        self.artists.attach(project,pid,self.artist)
+        scene={"id":"s0000","mode":"singing","framing":"close-up"}
+        data=project.read(pid)
+        data["scenes"]=[scene]
+        atomic_json(project.project(pid)/"project.json",data)
+        record=project.commit_result(pid,"s0000","image",self.root/"reference_1.png",{"test":True})
+        service=Assessments(project,self.engine,lambda _:None)
+        context=service.context(pid,scene)
+        a=service.assess(pid,scene,record,context)
+        self.assertEqual(a["status"],"UNCERTAIN")
+        self.assertEqual(a["best_score"],1.)
+        self.assertNotIn("feature",a["faces"][0])
+        calls=self.engine.inspect.call_count
+        self.assertEqual(service.assess(pid,scene,record,context),a)
+        self.assertEqual(self.engine.inspect.call_count,calls)
+        profile,decision=context
+        self.assertEqual(evaluate([],profile,decision)["reason"],"no_assessable_face")
+        self.assertEqual(evaluate([self.face,self.face],profile,decision)["reason"],"ambiguous_face_match")
+        self.assertEqual(evaluate([self.face],profile,{**decision,"expectation":"lead_absent"})["status"],"NOT_APPLICABLE")
+        self.assertEqual(evaluate([{**self.face,"feature":[0.,1.]}],profile,decision)["similarity_band"],"lower")
+
 if __name__=="__main__": unittest.main()
