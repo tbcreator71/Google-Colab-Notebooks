@@ -24,6 +24,7 @@ from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_mo
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
 from .production import Productions
+from .production_proposal import propose as propose_production
 from .prompt_compiler import resolve_production
 from .identity import FaceEngine
 from .identity_refs import IdentityProfiles
@@ -54,6 +55,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     operation=threading.Lock()
     state={"status":"idle"}
     completed_draft=None
+    completed_proposal=None
     logs=deque(maxlen=400)
     request_logs=deque(maxlen=200)
     def safe_log(value):
@@ -87,12 +89,12 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         return {}
 
     def launch(pid,kind,fn):
-        nonlocal completed_draft
+        nonlocal completed_draft,completed_proposal
         if not operation.acquire(blocking=False): raise HTTPException(409,'Operation already active')
         queue.cancel_event.clear()
         state.clear(); state.update(status='running',project=pid,kind=kind)
         def worker():
-            nonlocal completed_draft
+            nonlocal completed_draft,completed_proposal
             try:
                 result=fn()
                 if kind=='director':
@@ -104,6 +106,12 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                         logs.append("Director draft file not visible after save; restoring from completed result")
                         atomic_json(path,result)
                     state.update(status='complete',draft=key)
+                elif kind=="production":
+                    key=result["cache_key"]
+                    completed_proposal=(pid,key,result)
+                    path=project.project(pid)/"production-proposals"/(key+".json")
+                    if not path.is_file(): atomic_json(path,result)
+                    state.update(status="complete",proposal=key)
                 elif isinstance(result,dict):
                     statuses=[i['status'] for i in result['items']]
                     state.update(status='complete' if all(x=='complete' for x in statuses) else 'incomplete')
@@ -323,6 +331,31 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             seconds=float(data.get("seconds",5))
             if not .5<=seconds<=60: raise ValueError("Scene length must be .5–60 seconds")
             return project.initialize_timeline(pid,seconds)
+
+    @app.post("/api/projects/{pid}/production/propose")
+    def production_propose(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            if set(data)!={"model","consent","brief"}: raise ValueError("Invalid production proposal settings")
+            if data["consent"] is not True: raise ValueError("Explicit Gemini consent required")
+            brief=data["brief"]
+            from .director import BRIEF_FIELDS,bounded_text
+            if not isinstance(brief,dict) or set(brief)-BRIEF_FIELDS-{"schema_version"}: raise ValueError("Invalid proposal brief")
+            brief={k:bounded_text(v,k,40000 if k=="lyrics" else 8000) for k,v in brief.items() if k in BRIEF_FIELDS}
+            project.read(pid)
+            return launch(pid,"production",lambda:propose_production(project,pid,gemini_key,data["model"],brief,True,queue.cancel_event,comfy.log))
+
+    @app.get("/api/projects/{pid}/production/proposals/{key}")
+    def production_proposal(pid:str,key:str):
+        data=project.read(pid)
+        key=identifier(key)
+        path=project.project(pid)/"production-proposals"/(key+".json")
+        if path.is_file(): result=json.loads(path.read_text())
+        elif completed_proposal and completed_proposal[:2]==(pid,key): result=completed_proposal[2]
+        else: raise HTTPException(404,"Production proposal not found")
+        if result.get("cache_key")!=key: raise ValueError("Proposal cache mismatch")
+        if result["base_revision"]!=data.get("production_revision"): raise Conflict("Production changed; request a fresh proposal")
+        return result
 
     @app.get("/api/projects/{pid}/production/prompts")
     def production_prompts(pid:str):
