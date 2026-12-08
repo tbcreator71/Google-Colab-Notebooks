@@ -34,3 +34,6 @@ CPU YuNet/SFace enrollment; verified upstream LFS sizes and SHA256; immutable pr
 
 ## v0.6.3 — M2 scene-aware conditioning
 Enrolled facial crops for close-ups, body references for wider shots, zero-reference band cutaways, semantic role editor and per-scene preview. Reference scaling 0.75 MP each; output geometry and four steps unchanged. Previous M2 backend/UI CPU CI passed; new targeted regression tests and live ComfyUI acceptance pending. Existing media retained; new conditioning fingerprints may require regenerating selected keyframes.
+
+## v0.6.4 — M3 advisory assessment
+CPU evaluation of existing image versions, cached evidence and history status. Automatic rejection/retries remain disabled until calibrated. Live inference not yet verified.
