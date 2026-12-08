@@ -51,6 +51,8 @@ class Artists:
         if not target.is_file() or digest(target)!=checksum:
             raise IOError("Artist reference destination verification failed for "+role+"; retry upload")
         entry={"file":name,"sha256":checksum}
+        if record["references"].get(role)!=entry:
+            record.pop("identity_profile",None)
         record["references"][role]=entry
         atomic_json(self.folder(artist)/"artist.json",record)
         return entry
