@@ -287,6 +287,25 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                 consent=True,send_audio=data.get("send_audio",False),send_references=data.get("send_references",False),
                 cancel=queue.cancel_event,log=comfy.log))
 
+    @app.get("/api/projects/{pid}/director/drafts")
+    def list_director_drafts(pid:str):
+        with lock:
+            current=project.read(pid)
+            current_revision=revision(current)
+            rows=[]
+            for path in (project.project(pid)/"gemini-drafts").glob("*.json"):
+                key=path.stem
+                if len(key)!=64 or any(c not in "0123456789abcdef" for c in key): continue
+                try:
+                    record=json.loads(path.read_text())
+                    plan=record["plan"]
+                    if record.get("cache_key")!=key or plan.get("base_revision")!=current_revision: continue
+                    if plan.get("project_id")!=pid or plan.get("master_sha256")!=current["assets"].get("master",{}).get("sha256"): continue
+                    director.validate(pid,plan)
+                    rows.append({"cache_key":key,"model":record["model"],"scene_count":len(plan["scenes"]),"created_ns":path.stat().st_mtime_ns})
+                except (OSError,ValueError,KeyError,TypeError): continue
+            return sorted(rows,key=lambda r:r["created_ns"],reverse=True)
+
     @app.get("/api/projects/{pid}/director/drafts/{draft}")
     def read_director_draft(pid:str,draft:str):
         with lock:
