@@ -250,6 +250,7 @@ function renderProduction(){
  productionText();
 }
 async function loadProduction(){
+ await loadArtists();
  const current=pid,result=await api(base()+"/production");if(pid!==current)return;
  productionProject=current;productionRevision=result.revision;productionDraft=result.bible;productionBaseline=JSON.stringify(productionDraft);
  $("productionStatus").textContent=productionRevision?"Saved production "+productionRevision.slice(0,12):"Legacy mode. Save a production to activate structured cast direction.";
