@@ -1,0 +1,30 @@
+[![Open in Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/tbcreator71/Google-Colab-Notebooks/blob/Music_Video_Notebooks/ALINA_Music_Video_Studio.ipynb)
+# ALINA Music Video Studio v0.6.0
+Updated 2026-12-08. Gemini Storyboard Director replaces the local template generator. All 38 CPU tests passed at df2f9cc; live Gemini, browser and GPU acceptance remain pending.
+
+Keep the existing PROJECT_ROOT to preserve uploaded assets and projects. Enable notebook access to GEMINI_API_KEY in Colab Secrets. Open your project, enter a creative brief or load the concert preset, select the desired Gemini model, consent to processing and optionally include song audio and reference images. Generate storyboard, then review and apply the draft. Gemini uses your API quota; charges depend on your account. No automatic provider/model fallback. Identical requests reuse validated batches; use a different variation to request alternatives. Completed drafts can be recovered after restart if the project revision is unchanged.
+
+Authentication: ALINA_PASSWORD is a required Colab Secret with notebook access enabled. Any nonblank password is accepted; a long unique password is recommended. No generated fallback password. This authentication update has new regression tests pending CI verification.
+
+Gemini model selection now uses the live API catalog, preferring gemini-3.5-flash-lite when listed. Studio performs a small synthetic JSON generation check before submitting project media. Availability and quota still depend on your account. No automatic fallback. See https://ai.google.dev/gemini-api/docs/models and https://ai.google.dev/api/models. New changes pending runtime verification.
+
+## v0.5.4
+Numbered production workflow, visible live Gemini model dropdown with preferred gemini-3.5-flash-lite, explicit model-discovery status, bounded transient HTTP retries with Retry-After and cancellation, and running backend revision in the Studio header. Prior UI/backend commit 0f07d9c passed CPU CI; live browser and Gemini testing remain pending.
+
+## v0.5.5
+One-click Copy diagnostic log and Download diagnostic log at the top of Studio. Reports include active build, selected model, operation status, recent browser and API failures with endpoint and HTTP status, and bounded server logs. Review reports before sharing. Previous v0.5.4 CPU CI passed; new diagnostics tests pending. No new model downloads required.
+
+## v0.5.6
+Completed draft retrieval recovery: retain validated worker result in memory, restore missing draft file where possible, report saved batch count when no completed draft can be found, and allow explicit recovery or identical-settings resume. The underlying cause of the reported missing file has not been reproduced in Colab.
+
+## v0.6.0
+Artist reference integrity checks, destination checksum verification, exact failing reference role, project snapshot versus library comparison, and repair guidance. Re-upload original references and explicitly refresh identity when needed; never bypass checksums. Existing storyboard retained.
+
+## v0.6.0
+Fix ComfyUI image/audio staging: use top-level content-addressed input files instead of nested input paths, verify destination bytes, distinguish file validation from dynamic widget choice lists, preserve strict model choice validation and report actual /prompt rejection. Existing storyboard and models retained. GPU generation still requires live acceptance.
+
+## v0.6.0
+ComfyUI uses automatic VRAM management by default, rather than forced low-VRAM mode; opt into low-VRAM mode if needed. Keep model weights warm across batches and display ComfyUI process progress and diagnostic tail. Model weights and generation quality settings unchanged. Performance improvements require live L4 measurement.
+
+## v0.6.0
+Default image model is FLUX.2 Klein 4B distilled, with Qwen3 4B encoder and four-step sampling. Existing FLUX Dev files and prior results are retained. Run model installation (cell 4, profile both or flux) before launch. LTX models are unchanged. Live GPU acceptance remains pending.
