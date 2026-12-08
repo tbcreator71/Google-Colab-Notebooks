@@ -106,6 +106,7 @@ action("loadPreset",async()=>{
  resetDirectorPreview();msg("Preset loaded into the editor; save or generate to persist")
 });
 let geminiConfigured=false, geminiStarting=false, directorRunning=false, seenDirectorDraft="";
+let proposalRunning=false,proposalStarting=false;
 function directorButtons(){ $("proposeProduction").disabled=!geminiConfigured||geminiStarting||directorRunning||proposalRunning||proposalStarting; $("cancelProduction").disabled=!proposalRunning;for(const id of ["generateStoryboard","regenerateStoryboard"])$(id).disabled=!geminiConfigured||geminiStarting||directorRunning||proposalRunning||proposalStarting;$("cancelDirector").disabled=!directorRunning}
 async function loadGeminiProvider(){
  geminiConfigured=false;directorButtons();$("geminiModel").disabled=true;$("refreshGeminiModels").disabled=true;$("geminiStatus").textContent="Loading available models from Google...";
@@ -212,7 +213,7 @@ action("directorApply",async()=>{if(previewText!==$("directorJson").value)throw 
 action("directorRestore",async()=>{const v=$("directorRevisions").value;if(!v)throw Error("No saved revision");if(!confirm("Restore this storyboard? Generated media will be retained."))return;await api(base()+"/director/restore",{version:v,base_revision:restoreRevision});resetDirectorPreview();await load(pid);msg("Storyboard restored")});
 action("selectAll",()=>document.querySelectorAll(".pick").forEach(x=>x.checked=true));
 action("selectNone",()=>document.querySelectorAll(".pick").forEach(x=>x.checked=false));
-let seenProductionProposal="",proposalRunning=false,proposalStarting=false,productionDraft=null,productionRevision=null,productionBaseline="",productionProject=null;
+let seenProductionProposal="",productionDraft=null,productionRevision=null,productionBaseline="",productionProject=null;
 function productionDirty(){return !!productionDraft&&(JSON.stringify(productionDraft)!==productionBaseline||$("productionJson").value!==JSON.stringify(productionDraft,null,2))}
 function productionText(){ $("productionJson").value=JSON.stringify(productionDraft,null,2); }
 function productionField(parent,row,key,label,type="text"){
