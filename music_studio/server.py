@@ -27,7 +27,7 @@ import json
 from collections import deque
 
 def create_app(root,work,comfy_root,password,gemini_key=None):
-    if len(password)<16: raise ValueError("Require a password of at least 16 characters")
+    if not isinstance(password,str) or not password.strip(): raise ValueError("ALINA_PASSWORD must be a nonempty password")
     gemini_key=gemini_key if gemini_key is not None else os.environ.get("GEMINI_API_KEY","")
     project=Project(root)
     director=Director(project)
