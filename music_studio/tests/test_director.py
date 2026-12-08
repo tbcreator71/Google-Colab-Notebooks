@@ -128,6 +128,58 @@ class DirectorTests(unittest.TestCase):
             self.assertNotIn("private detail",str(result))
         self.assertEqual(self.get(self.base)["scenes"],self.original)
 
+    def test_gemini_media_consent(self):
+        from PIL import Image
+        import base64
+        artist=self.post("/api/artists",{"name":"ALINA"})
+        image=io.BytesIO()
+        Image.new("RGB",(1600,800),"purple").save(image,format="PNG")
+        response=self.client.post("/api/artists/"+artist["id"]+"/references/reference_1",auth=self.auth,files={"file":("ref.png",image.getvalue(),"image/png")})
+        self.assertEqual(response.status_code,200,response.text)
+        self.post(self.base+"/artist",{"artist":artist["id"]})
+        plan=self.plan()
+        response=Mock(status_code=200)
+        response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(plan)}]}}]}
+        with patch("music_studio.gemini_director.requests.post",return_value=response) as call:
+            self.post(self.base+"/director/generate",{"send_audio":True,"send_references":True},400)
+            call.assert_not_called()
+            self.post(self.base+"/director/generate",{"consent":True})
+            self.assertEqual(len(call.call_args.kwargs["json"]["contents"][0]["parts"]),1)
+            draft=self.post(self.base+"/director/generate",{"consent":True,"send_audio":True,"send_references":True})
+            parts=call.call_args.kwargs["json"]["contents"][0]["parts"]
+            media=[p["inlineData"] for p in parts if "inlineData" in p]
+            self.assertEqual([p["mimeType"] for p in media],["audio/mp3","image/jpeg"])
+            with Image.open(io.BytesIO(base64.b64decode(media[1]["data"]))) as decoded:
+                self.assertEqual(decoded.size,(1024,512))
+            self.assertEqual(draft["reference_roles_sent"],["reference_1"])
+            self.assertTrue(draft["audio_sent"])
+            self.assertEqual(call.call_count,2)
+
+    def test_gemini_selected_merge(self):
+        initial=self.post(self.base+"/director/import-apply",self.plan())["scenes"]
+        plan=self.plan()
+        target=initial[1]["id"]
+        plan["scenes"]=[plan["scenes"][1]]
+        plan["scenes"][0]["image_prompt"]="New close-up"
+        response=Mock(status_code=200)
+        response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(plan)}]}}]}
+        with patch("music_studio.gemini_director.requests.post",return_value=response):
+            draft=self.post(self.base+"/director/generate",{"consent":True,"selected":[target]})
+            self.assertEqual(draft["preview"]["changed"],[target])
+            self.assertEqual(draft["preview"]["scenes"][0],initial[0])
+            self.assertEqual(self.get(self.base)["scenes"],initial)
+            self.post(self.base+"/director/import-apply",draft["plan"])
+        self.assertEqual(self.get(self.base)["scenes"][1]["image_prompt"],"New close-up")
+
+    def test_gemini_rejects_unexpected_targets(self):
+        initial=self.post(self.base+"/director/import-apply",self.plan())["scenes"]
+        plan=self.plan()
+        response=Mock(status_code=200)
+        response.json.return_value={"candidates":[{"finishReason":"STOP","content":{"parts":[{"text":json.dumps(plan)}]}}]}
+        with patch("music_studio.gemini_director.requests.post",return_value=response):
+            self.post(self.base+"/director/generate",{"consent":True,"selected":[initial[1]["id"]]},400)
+        self.assertEqual(self.get(self.base)["scenes"],initial)
+
     def test_auth(self):
         self.assertEqual(self.client.get(self.base+"/director/packet").status_code,401)
         self.assertEqual(self.client.post(self.base+"/director/import-apply",json={}).status_code,401)
