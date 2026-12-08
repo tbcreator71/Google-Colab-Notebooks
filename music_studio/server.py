@@ -265,10 +265,10 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     def generate_storyboard(pid:str,data:dict):
         with lock:
             ensure_idle()
-            if set(data)-{"selected","variation","model","consent","send_audio"}: raise ValueError("Unknown director settings")
+            if set(data)-{"selected","variation","model","consent","send_audio","send_references"}: raise ValueError("Unknown director settings")
             result=generate_gemini(director,pid,gemini_key,model=data.get("model",DEFAULT_MODEL),
                 selected=data.get("selected"),variation=data.get("variation",0),
-                consent=data.get("consent",False),send_audio=data.get("send_audio",False))
+                consent=data.get("consent",False),send_audio=data.get("send_audio",False),send_references=data.get("send_references",False))
             return {**result,"preview":director.preview(pid,result["plan"]),
                     "warning":"Gemini creative interpretation; verify scene timing and visual continuity."}
 
