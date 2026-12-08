@@ -67,8 +67,9 @@ def suggest_modes(master,vocals,scenes,threshold_db=-35.0,min_activity=0.25):
         raise ValueError("Invalid activity threshold")
     duration=probe(master,"a")
     if duration>3600: raise ValueError("Audio exceeds one hour")
-    if abs(probe(vocals,"a")-duration)>0.04:
-        raise ValueError("Vocal stem must align with master")
+    vocal_duration=probe(vocals,"a")
+    if abs(vocal_duration-duration)>0.04:
+        raise ValueError(f"Vocal stem must align with master: master {duration:.3f}s, vocals {vocal_duration:.3f}s, difference {vocal_duration-duration:+.3f}s. Re-extract vocals from the current master (enable Replace existing vocals).")
     rate=8000
     raw=subprocess.check_output(["ffmpeg","-nostdin","-v","error","-i",str(vocals),"-vn","-ac","1","-ar",str(rate),"-f","s16le","-"],timeout=120)
     samples=array.array("h")
