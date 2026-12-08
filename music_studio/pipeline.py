@@ -7,6 +7,7 @@ from .store import digest
 from .queue import Cancelled
 from .artists import Artists
 from .director import effective_prompt
+from .identity_policy import resolve as resolve_identity
 
 class Pipeline:
     def __init__(self,project,workflows,queue,work):
@@ -21,6 +22,12 @@ class Pipeline:
         mode="flux" if kind=="image" else {"singing":"a2v","cinematic":"i2v"}[scene["mode"]]
         if mode not in config: raise ValueError("Missing registered workflow: "+mode)
         version=config[mode]
+        conditioning=resolve_identity(self.project,pid,scene,config) if kind=="image" else None
+        if conditioning is not None:
+            variants=config.get("flux_variants",{})
+            count=str(len(conditioning["entries"]))
+            if count not in variants: raise ValueError("Identity-aware FLUX workflow unavailable; refresh generation configuration")
+            version=variants[count]
         record=self.workflows.load(mode,version)
         settings=config.get("settings",{}).get(mode,{})
         settings=dict(settings)
@@ -28,12 +35,14 @@ class Pipeline:
         if two_stage:
             settings["spatial_multiple"]=64
         values=aligned_video_settings(scene,**settings)
-        values['prompt']=effective_prompt(scene,kind)
+        values['prompt']=conditioning['prompt'] if conditioning is not None else effective_prompt(scene,kind)
         if two_stage:
             values["width"]//=2
             values["height"]//=2
         assets={}
-        if kind=="image":
+        if conditioning is not None:
+            assets={f"reference_{i+1}":entry["path"] for i,entry in enumerate(conditioning["entries"])}
+        elif kind=="image":
             refs=config.get("references",{})
             for key in record["bindings"]:
                 if key.startswith("reference_"):
@@ -65,6 +74,9 @@ class Pipeline:
         graph,identity,node=self.workflows.prepare(mode,version,values,assets)
         inventory=config["model_inventory"]
         identity["model_inventory"]=inventory.get("flux" if mode=="flux" else "ltx",inventory) if isinstance(inventory,dict) else inventory
+        if conditioning is not None:
+            identity["conditioning"]={k:v for k,v in conditioning.items() if k not in ("entries","prompt")}
+            identity["conditioning"]["references"]=[{k:v for k,v in entry.items() if k!="path"} for entry in conditioning["entries"]]
         identity["timeline_interval"]=[scene["start_frame"],scene["end_frame"]] if kind=="video" else None
         return {"scene":scene["id"],"inputs":identity,"graph":graph,"node":node}
 
