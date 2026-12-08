@@ -46,3 +46,6 @@ Separate global planning request from scene-prose response instructions, enforce
 
 ## v0.7.2 — Smaller planning requests and collapsible Studio
 Compact whole-song arc, six-scene shot checkpoints and six-scene prose batches. Optional media is sent once in the arc pass for structured productions, not repeated for each batch. Shared arc and cumulative coverage deficits guide shot batches. All main sections and scene cards are collapsible, with selection and edits retained. Smaller requests mitigate overload but cannot guarantee provider availability. Existing project media and production revisions are retained. Live validation pending.
+
+## v0.7.3 — Deterministic storyboard finalization
+Structured shots already contain the generation contract. Remove the redundant Gemini prose pass that failed after 51/51 validated shots. Construct storyboard headers, scene IDs, timing, seeds, cast names and compiled prompts locally. Retain the v4 planning cache identity so identical project/model/variation/media settings reuse completed arc and shot checkpoints. Legacy storyboard generation remains unchanged. Live recovery not yet verified.
