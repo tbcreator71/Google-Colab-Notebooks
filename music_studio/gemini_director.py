@@ -426,3 +426,47 @@ def generate(director,pid,key,model=DEFAULT_MODEL,selected=None,variation=0,cons
     folder.mkdir(exist_ok=True)
     atomic_json(path,record)
     return record
+
+
+def recover_shot_checkpoints(director,pid,cache_key=None):
+    """Explicit offline recovery: old v4 checkpoints survive changed model selection or storyboard restore.
+    Never silently apply a recovered plan. The user must review it against current production.
+    """
+    from .store import identifier
+    packet=director.packet(pid)
+    if packet["schema_version"]!=2: raise ValueError("Save a production bible before recovering structured shots")
+    timeline=packet["existing_timeline"]
+    targets={s["id"] for s in timeline if not s.get("locked")}
+    folder=director.project.project(pid)/"gemini-drafts"
+    candidates=[]
+    for arc_path in folder.glob("*-global.json"):
+        key=arc_path.name.removesuffix("-global.json")
+        if len(key)!=64 or not re.fullmatch(r"[a-f0-9]{64}",key): continue
+        if cache_key is not None and key!=cache_key: continue
+        try:
+            arc=json.loads(arc_path.read_text())["arc"]["visual_arc"]
+            rows={}
+            for part in sorted(folder.glob(key+"-shots-*.json")):
+                plan=json.loads(part.read_text())["plan"]
+                subset={row["id"] for row in plan["shots"]}
+                if not subset<=targets or subset&rows.keys(): raise ValueError("Checkpoint targets differ from current unlocked scenes")
+                rows.update(validate_global_plan(plan,packet["production_bible"],timeline,subset))
+            if set(rows)!=targets: continue
+            preserved={}
+            for scene in timeline:
+                if scene["id"] in targets: continue
+                preserved[scene["id"]]=dict(id=scene["id"],start_frame=scene["start_frame"],end_frame=scene["end_frame"],
+                    mode=scene["mode"] if scene["mode"]!="unclassified" else "cinematic",section=scene.get("section",""),
+                    image_prompt=effective_prompt(scene,"image") or "Locked scene",video_prompt=effective_prompt(scene,"video") or "Locked scene",
+                    framing=scene.get("framing",""),camera_motion=scene.get("camera_motion",""),emotion=scene.get("emotion",""),
+                    performers=scene.get("performers",[]),seed=scene["seed"],references=scene.get("references",{}),
+                    shot=scene.get("shot",{"framing":"wide","environment":None,"focus":[],"visible_cast":[],"camera":"","depth_of_field":"","motion":"","lip_sync_target":None}))
+            plan=assemble_structured_storyboard(packet,rows,targets,preserved,0)
+            director.validate(pid,plan)
+            candidates.append({"checkpoint":key,"created_ns":arc_path.stat().st_mtime_ns,"scene_count":len(rows),"visual_arc":arc,"plan":plan,"preview":director.preview(pid,plan)})
+        except (OSError,ValueError,TypeError,KeyError,AttributeError): continue
+    candidates.sort(key=lambda r:r["created_ns"],reverse=True)
+    if cache_key is not None:
+        if not candidates: raise ValueError("No complete checkpoint compatible with current cast and scene IDs")
+        return candidates[0]
+    return [{k:v for k,v in row.items() if k not in ("plan","preview")} for row in candidates]
