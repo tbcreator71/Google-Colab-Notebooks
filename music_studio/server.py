@@ -23,6 +23,7 @@ from .local_director import preset
 from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_models, probe_model
 from .audio_tools import waveform, separate, suggest_modes
 from .artists import Artists
+from .production import Productions
 from .identity import FaceEngine
 from .identity_refs import IdentityProfiles
 from .identity_assessment import Assessments
@@ -39,6 +40,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     project=Project(root)
     director=Director(project)
     artists=Artists(root)
+    productions=Productions(project)
     work=Path(work); work.mkdir(parents=True,exist_ok=True)
     telemetry=Telemetry(work)
     queue=GenerationQueue(project)
@@ -320,6 +322,21 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             seconds=float(data.get("seconds",5))
             if not .5<=seconds<=60: raise ValueError("Scene length must be .5–60 seconds")
             return project.initialize_timeline(pid,seconds)
+
+    @app.get("/api/projects/{pid}/production")
+    def production_read(pid:str):
+        return productions.current(pid)
+
+    @app.get("/api/projects/{pid}/production/template/{name}")
+    def production_template(pid:str,name:str):
+        return productions.draft(pid,name)
+
+    @app.post("/api/projects/{pid}/production")
+    def production_save(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            if set(data)!={"bible","base_revision"}: raise ValueError("Invalid production save request")
+            return productions.save(pid,data["bible"],data["base_revision"])
 
     @app.get("/api/projects/{pid}/creative-brief")
     def creative_brief(pid:str):
