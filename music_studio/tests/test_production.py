@@ -140,4 +140,23 @@ class ProductionTests(unittest.TestCase):
         html=(Path(__file__).resolve().parents[1]/"studio.html").read_text()
         self.assertLess(html.index("let proposalRunning="),html.index("loadGeminiProvider();"))
 
+    def test_structured_finalizer_uses_validated_shots_not_llm_envelope(self):
+        from music_studio.gemini_director import assemble_structured_storyboard
+        from music_studio.director import HEADER_FIELDS,SCENE_FIELDS
+        b=self.production.draft(self.pid,"ensemble")
+        original={"id":"s1","start_frame":0,"end_frame":125,"seed":123}
+        shot={"framing":"medium","environment":"performance_space","focus":["drummer"],"visible_cast":[{"subject":"drummer","presence":"required","count":1,"position":"center","plane":"foreground","action":"playing drums","visibility":"upper_body"}],"camera":"stationary","depth_of_field":"deep","motion":"drumming","lip_sync_target":None}
+        packet={"schema_version":2,"project_id":self.pid,"master_sha256":"test","base_revision":"test","fps":25,"total_frames":125,"production_bible":b,"existing_timeline":[original]}
+        plan=assemble_structured_storyboard(packet,{"s1":{"id":"s1","mode":"cinematic","section":"verse","shot":shot}},{"s1"},{},0)
+        self.assertEqual(set(plan),HEADER_FIELDS)
+        row=plan["scenes"][0]
+        self.assertEqual(set(row),SCENE_FIELDS|{"shot"})
+        self.assertEqual(row["shot"],shot)
+        self.assertEqual(row["seed"],123)
+        self.assertEqual(row["end_frame"],125)
+        self.assertEqual(row["performers"],["Drummer"])
+        self.assertIn("Drummer",row["image_prompt"])
+        self.assertNotIn("Artist One",row["image_prompt"])
+        self.assertEqual(row["references"],{})
+
 if __name__=="__main__": unittest.main()
