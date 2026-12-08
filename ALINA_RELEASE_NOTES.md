@@ -31,3 +31,6 @@ Default image model is FLUX.2 Klein 4B distilled, with Qwen3 4B encoder and four
 
 ## v0.6.2 — M1 identity enrollment
 CPU YuNet/SFace enrollment; verified upstream LFS sizes and SHA256; immutable profiles and contextual face crops; project snapshot pinning; basic enrollment UI and mocked regression tests. YuNet directory license MIT, SFace directory Apache-2.0. No automatic generated-image scoring or retries yet. Live enrollment and threshold calibration pending.
+
+## v0.6.3 — M2 scene-aware conditioning
+Enrolled facial crops for close-ups, body references for wider shots, zero-reference band cutaways, semantic role editor and per-scene preview. Reference scaling 0.75 MP each; output geometry and four steps unchanged. Previous M2 backend/UI CPU CI passed; new targeted regression tests and live ComfyUI acceptance pending. Existing media retained; new conditioning fingerprints may require regenerating selected keyframes.
