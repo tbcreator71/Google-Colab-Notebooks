@@ -5,7 +5,7 @@ import time
 import uuid
 from .store import atomic_json, fingerprint, identifier, validate_timeline
 from .media import master_frames, segment
-from .audio_tools import suggest_modes
+from .music_analysis import analyze, suggest_timeline, compact_summary
 
 BRIEF_FIELDS={"concept","setting","wardrobe","hair_makeup","lighting","cast","props","camera","continuity","exclusions","emotional_arc","lyrics"}
 SCENE_FIELDS={"id","start_frame","end_frame","mode","section","image_prompt","video_prompt","framing","camera_motion","emotion","performers","seed","references"}
@@ -53,14 +53,31 @@ class Director:
         total=master_frames(master)
         scenes=data["scenes"] or segment(master,seconds)
         if len(scenes)>1000: raise ValueError("Too many scenes; use longer scene durations")
-        activity=None
-        if "vocals" in data["assets"]:
-            activity=suggest_modes(master,self.project.asset_path(pid,"vocals"),scenes)
+        analysis=analyze(self.project,pid)
+        summary=compact_summary(analysis,scenes)
+        activity={"method":analysis["version"],"scenes":[{"scene":r["scene"],"activity":r["vocal_activity"],"suggested_mode":("unclassified" if r["vocal_activity"] is None else "singing" if r["vocal_activity"]>=.25 else "cinematic")} for r in summary["scenes"]]}
         return {"schema_version":1,"project_id":pid,"master_sha256":data["assets"]["master"]["sha256"],
                 "base_revision":revision(data),"fps":25,"total_frames":total,
                 "creative_brief":self.brief(pid),"available_reference_roles":roles(data),
-                "existing_timeline":scenes,"vocal_activity":activity,
+                "existing_timeline":scenes,"vocal_activity":activity,"music_analysis":summary,
                 "instructions":"Return a JSON object with exactly schema_version, project_id, master_sha256, base_revision, fps, total_frames, scenes. Copy header values unchanged. Keep all existing scene IDs and frame boundaries. For every scene provide id,start_frame,end_frame,mode (singing or cinematic),section,image_prompt,video_prompt,framing,camera_motion,emotion,performers (list of names),seed (integer 0..2147483647),references (object mapping reference_1..reference_4 to available role names). Preserve locked scenes; they will be retained by Studio. Use the complete creative brief and adjacent scenes for continuity. Image prompts describe the still composition; video prompts describe movement and singing. Vocal activity is an estimate, not exact lyric alignment. Return JSON only. Do not invent timing evidence."}
+
+    def analyze(self,pid,target=5,minimum=3,maximum=7):
+        data=self.project.read(pid)
+        if "master" not in data["assets"]: raise ValueError("Upload master song first")
+        analysis=analyze(self.project,pid)
+        proposed=suggest_timeline(analysis,target,minimum,maximum)
+        if len(proposed)>1000: raise ValueError("Too many scenes; increase duration")
+        return {"base_revision":revision(data),"cache_key":analysis["cache_key"],"total_frames":analysis["total_frames"],"proposed":proposed,"summary":compact_summary(analysis,proposed),"existing_summary":compact_summary(analysis,data["scenes"])}
+
+    def apply_analysis(self,pid,request):
+        data=self.project.read(pid)
+        if request.get("base_revision")!=revision(data): raise Conflict("Project changed; analyze again")
+        if data["scenes"]: raise Conflict("Existing timeline preserved; restore an empty revision or use a new project for automatic segmentation")
+        result=self.analyze(pid,request.get("target",5),request.get("minimum",3),request.get("maximum",7))
+        if request.get("cache_key")!=result["cache_key"]: raise Conflict("Audio analysis changed; analyze again")
+        self.snapshot(pid,data)
+        return self.project.save_scenes(pid,result["proposed"])
 
     def validate(self,pid,plan):
         data=self.project.read(pid)
