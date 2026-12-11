@@ -60,6 +60,10 @@ def prepare_production(project,pid,cancel,propose=None):
     # A complete legacy storyboard remains usable without schema migration.
     if not missing_direction(project,pid):
         return {"revision":None,"source":"legacy"}
+    # Retain legacy schema when any authored scene would otherwise require migration.
+    scenes=project.read(pid)["scenes"]
+    if any(effective_prompt(s,"image").strip() or effective_prompt(s,"video").strip() for s in scenes):
+        return {"revision":None,"source":"legacy"}
     if propose is None: raise Blocked("Authorize creative planning to prepare the production")
     proposal=propose()
     check_cancel(cancel)
@@ -126,6 +130,8 @@ def prepare_storyboard(project,director,pid,cancel,generate=None,recovery=None):
     result=generate(ids)
     check_cancel(cancel)
     director.validate(pid,result["plan"])
+    if not preserves_authored(project,pid,result["plan"],missing):
+        raise Blocked("Generated storyboard would replace existing authored scenes")
     director.apply(pid,result["plan"])
     remaining=missing_direction(project,pid)
     if remaining: raise Blocked("Storyboard still has incomplete direction: "+", ".join(row["scene"] for row in remaining))
@@ -140,7 +146,7 @@ def vocal_identity(project,pid):
     if "vocals" not in data["assets"]: return None
     master=project.asset_path(pid,"master")
     vocals=project.asset_path(pid,"vocals")
-    difference=probe(vocals,"a")-probe(master,"a")
+    difference=float(probe(vocals,"a")-probe(master,"a"))
     if abs(difference)>0.04:
         raise Blocked(f"Existing vocal stem differs from master by {difference:+.3f}s. Supply an aligned stem or explicitly authorize replacement.")
     return {"required":True,"master":data["assets"]["master"],"vocals":data["assets"]["vocals"]}
