@@ -26,7 +26,7 @@
 <details><summary>Alternative: external director JSON exchange</summary><button id="packet">Download planning packet</button><button id="copyPacket">Copy packet and instructions</button><p><label>Import storyboard JSON <input id="directorFile" type="file" accept=".json,application/json"></label></p><p>Imported JSON appears in the review field above.</p></details>
 </details><details class="fold-panel"> <summary>5. Review and edit scenes</summary><button id="expandScenes">Expand scenes</button><button id="collapseScenes">Collapse scenes</button><button id="selectAll">Select all</button><button id="selectNone">Select none</button><label>Scene seconds <input id="seconds" type="number" min=".5" max="60" step=".5" value="5"></label><button id="segment">Create timeline</button><button id="save">Save edits</button><button id="suggestModes">Suggest scene modes</button><button id="applyModes">Classify unassigned scenes</button><pre id="modeSuggestions"></pre><div id="scenes"></div></details>
 <details><summary>Advanced workflow configuration</summary><p>Register a reviewed API graph and its bindings using the JSON record described in workflow_setup.md.</p><textarea id="workflow" placeholder='{"mode":"a2v","graph":{},"bindings":{},"output_node":"...","provenance":{}}'></textarea><button id="register">Register workflow</button><p>Project generation configuration (workflow versions, reference roles, settings and model inventory).</p><textarea id="config">{}</textarea><button id="saveConfig">Save configuration</button></details>
-<details class="fold-panel"> <summary>6. Generate keyframes, then videos</summary><p>Generate keyframes first. Review the images, then generate video clips using the selected scenes.</p><p id="storyboardReadiness" role="status"></p><button id="images">Generate keyframes</button><button id="videos">Generate videos</button><label><input id="force" type="checkbox">Regenerate selected scenes</label><button id="cancel">Cancel generation</button><p id="status"></p><pre id="queue"></pre><h3>ComfyUI execution progress</h3><pre id="comfyProgress">No active generation</pre></details>
+<details class="fold-panel"> <summary>6. Generate keyframes, then videos</summary><p>Generate keyframes first. Review the images, then generate video clips using the selected scenes.</p><p id="storyboardReadiness" role="status"></p><button id="recoverForGeneration">Recover completed storyboard for review</button><button id="images">Generate keyframes</button><button id="videos">Generate videos</button><label><input id="force" type="checkbox">Regenerate selected scenes</label><button id="cancel">Cancel generation</button><p id="status"></p><pre id="queue"></pre><h3>ComfyUI execution progress</h3><pre id="comfyProgress">No active generation</pre></details>
 <details class="fold-panel"> <summary>7. Assemble and download music video</summary><select id="height"><option>720</option><option selected>1080</option><option>2160</option></select><button id="export">Assemble export</button><select id="exports"></select><button id="view">Open export</button><video id="preview" controls preload="metadata"></video><a id="download" hidden>Download video</a></details>
 <details class="fold-panel"> <summary>Runtime hardware</summary><p id="hardware">Reading hardware...</p></details><details class="fold-panel"> <summary>Live console</summary><button id="copy">Copy diagnostic log</button><pre id="logs"></pre></details>
 </main><script>
@@ -176,11 +176,19 @@ async function retrieveDirectorDraft(draft){
  $("geminiProgress").textContent="Gemini draft ready. Apply storyboard to save it.";
 }
 action("cancelDirector",async()=>{await api("/api/cancel",{});$("geminiProgress").textContent="Cancellation requested. Current API call may finish."});
-action("findCheckpoints",async()=>{
+async function findCheckpoints(){
  if(!pid)throw Error("Open a project");
  const rows=await api(base()+"/director/checkpoints");
  $("checkpointChoice").replaceChildren(...rows.map(r=>option(r.checkpoint,new Date(r.created_ns/1000000).toLocaleString()+" · "+r.scene_count+" shots · "+r.checkpoint.slice(0,8))));
  $("checkpointStatus").textContent=rows.length?rows.length+" complete shot plans found. Select one to review against the current production. No Gemini request required.":"No complete compatible shot plans found.";
+ return rows;
+}
+action("findCheckpoints",findCheckpoints);
+action("recoverForGeneration",async()=>{
+ $("director").open=true;$("geminiPanel").open=true;$("directorJson").closest("details").open=true;
+ const rows=await findCheckpoints();
+ if(!rows.length)throw Error("No complete compatible shot plan found. Generate a storyboard in 4C, then apply it in 4D.");
+ $("checkpointChoice").focus();msg("Select a recovered plan and click Review recovered shots, then Apply storyboard in 4D.");
 });
 action("recoverCheckpoint",async()=>{
  const key=$("checkpointChoice").value;if(!key)throw Error("Find and select a complete shot plan first");
