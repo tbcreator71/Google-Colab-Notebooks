@@ -17,7 +17,11 @@ from .queue import GenerationQueue
 from .comfy import Comfy
 from .workflows import Workflows
 from .store import identifier, atomic_json, digest
-from .pipeline import Pipeline
+from .pipeline import Pipeline, require_scene_prompt
+from .orchestrator import Runs, Stage, Blocked
+from .store import fingerprint
+from fastapi.responses import StreamingResponse
+import asyncio
 from .director import Director, Conflict, revision
 from .local_director import preset
 from .gemini_director import generate as generate_gemini, DEFAULT_MODEL, list_models, probe_model, recover_shot_checkpoints
@@ -67,6 +71,9 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         route=request.url.path[:500]
         if route.startswith("/api/") and (status>=400 or request.method!="GET"):
             request_logs.append({"time":time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()),"method":request.method,"path":route,"status":status,"detail":safe_log(detail)})
+    runs=Runs(project)
+    interrupted_runs=runs.recover()
+    if interrupted_runs: logs.append(f'Recovered {interrupted_runs} interrupted production runs.')
     recovered=queue.recover()
     if recovered: logs.append(f"Recovered {recovered} interrupted queue items; rerun unfinished scenes to resume.")
     comfy.log=lambda message: logs.append(str(message))
@@ -101,7 +108,9 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             nonlocal completed_draft,completed_proposal
             try:
                 result=fn()
-                if kind=='director':
+                if kind=='unified':
+                    state.update(status=result['status'],run=result['id'],stage=result.get('stage'),error=result.get('error'))
+                elif kind=='director':
                     # Retain the validated result in memory as well as on Drive.
                     key=result["cache_key"]
                     completed_draft=(pid,key,result)
@@ -701,6 +710,94 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     @app.get("/api/comfy-progress")
     def comfy_progress():
         return {"lines":comfy_log_tail()[-12:]}
+
+    def run_anchor(pid):
+        current=project.read(pid)
+        return {"master":current["assets"].get("master"),"artist":current.get("artist"),
+                "production_revision":current.get("production_revision"),
+                "direction":current.get("visual_direction"),
+                "scenes":fingerprint(current["scenes"]),"config":fingerprint(config(pid))}
+
+    def validation_stages(pid):
+        # U1 exposes a real, read-only validation target. Later milestones add
+        # preparation, planning and media stages to this same service.
+        def inputs(_): return run_anchor(pid)
+        def execute(_,cancel):
+            current=project.read(pid)
+            if "master" not in current["assets"]: raise Blocked("Upload the master song")
+            project.asset_path(pid,"master")
+            if not current["scenes"]: raise Blocked("Timeline is missing")
+            for scene in current["scenes"]:
+                if cancel.is_set(): raise Cancelled()
+                require_scene_prompt(scene,"image")
+                require_scene_prompt(scene,"video")
+                if scene["mode"] not in ("singing","cinematic"):
+                    raise Blocked("Scene mode is missing: "+scene["id"])
+            return {"anchor":fingerprint(run_anchor(pid)),"scene_count":len(current["scenes"])}
+        def verify(output):
+            return isinstance(output,dict) and output.get("anchor")==fingerprint(run_anchor(pid))
+        return [Stage("validate",inputs,execute,verify)]
+
+    def launch_run(pid,row):
+        rid=row["id"]
+        def notify(updated):
+            state.update(run=rid,stage=updated.get("stage"))
+        result=launch(pid,"unified",lambda:runs.execute(pid,rid,validation_stages(pid),
+            run_anchor(pid),queue.cancel_event,notify))
+        return {**result,"run":rid}
+
+    @app.post("/api/projects/{pid}/runs")
+    def start_run(pid:str,data:dict):
+        with lock:
+            ensure_idle()
+            if data!={"target":"validate"}: raise ValueError("Only validation runs are enabled in this development milestone")
+            row=runs.create(pid,{"target":"validate"},run_anchor(pid))
+            return launch_run(pid,row)
+
+    @app.get("/api/projects/{pid}/runs")
+    def list_runs(pid:str):
+        return runs.list(pid)
+
+    @app.get("/api/projects/{pid}/runs/{rid}")
+    def read_run(pid:str,rid:str):
+        return runs.read(pid,rid)
+
+    @app.post("/api/projects/{pid}/runs/{rid}/resume")
+    def resume_run(pid:str,rid:str):
+        with lock:
+            ensure_idle()
+            row=runs.read(pid,rid)
+            if row["anchor"]!=run_anchor(pid): raise Conflict("Production inputs changed; start a new run")
+            return launch_run(pid,row)
+
+    @app.post("/api/projects/{pid}/runs/{rid}/cancel")
+    def cancel_run(pid:str,rid:str):
+        if not operation.locked() or state.get("project")!=pid or state.get("run")!=rid:
+            raise HTTPException(409,"This production run is not active")
+        queue.cancel()
+        return {"requested":True,"run":rid}
+
+    @app.get("/api/projects/{pid}/runs/{rid}/events")
+    async def run_events(pid:str,rid:str,request:Request):
+        # Snapshot stream: every revision is authoritative, so reconnects
+        # need no replay buffer. Polling remains the fallback for buffered tunnels.
+        await run_in_threadpool(runs.read,pid,rid)
+        async def stream():
+            last=None
+            heartbeat=time.monotonic()
+            while not await request.is_disconnected():
+                row=await run_in_threadpool(runs.read,pid,rid)
+                if row["revision"]!=last:
+                    last=row["revision"]
+                    yield "id: "+str(last)+"\n"+"event: state\n"+"data: "+json.dumps(row,ensure_ascii=True)+"\n\n"
+                    heartbeat=time.monotonic()
+                elif time.monotonic()-heartbeat>=15:
+                    yield ": heartbeat\n\n"
+                    heartbeat=time.monotonic()
+                if row["status"] in ("complete","failed","blocked","cancelled","interrupted"): break
+                await asyncio.sleep(.5)
+        return StreamingResponse(stream(),media_type="text/event-stream",
+                                 headers={"X-Accel-Buffering":"no","Cache-Control":"no-cache"})
 
     @app.get("/api/operation")
     def operation_status():
