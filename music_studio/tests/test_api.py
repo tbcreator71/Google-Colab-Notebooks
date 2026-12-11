@@ -83,4 +83,83 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(self.get(base+"/queue/video")["items"],[])
         self.assertEqual(self.client.get(base+"/assets/master",auth=self.auth).content,b.getvalue())
 
+    def test_persistent_run_api_and_concurrent_cancel(self):
+        import time
+        import threading
+        from unittest.mock import patch
+        from music_studio.project import Project
+        p=self.post("/api/projects",json={"name":"Responsive test"})
+        base="/api/projects/"+p["id"]
+        b=io.BytesIO()
+        with wave.open(b,"wb") as w:
+            w.setnchannels(1);w.setsampwidth(2);w.setframerate(8000)
+            w.writeframes(bytes(16000))
+        self.post(base+"/assets/master",files={"file":("test.wav",b.getvalue(),"audio/wav")})
+        scenes=self.post(base+"/timeline",json={"seconds":1})
+        for scene in scenes:
+            scene.update(mode="cinematic",prompt="Wide stage shot")
+        self.post(base+"/timeline",json={"scenes":scenes})
+        entered=threading.Event()
+        release=threading.Event()
+        original=Project.asset_path
+        def delayed(project,pid,role):
+            entered.set()
+            if not release.wait(5): raise RuntimeError("Test worker release timed out")
+            return original(project,pid,role)
+        def terminal(path):
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline:
+                row=self.get(path)
+                if row["status"] in ("complete","failed","blocked","cancelled","interrupted") and not self.get("/api/health")["operation_active"]:
+                    return row
+                time.sleep(.02)
+            self.fail("Run did not reach terminal state")
+        with patch.object(Project,"asset_path",delayed):
+            try:
+                accepted=self.post(base+"/runs",json={"target":"validate"})
+                path=base+"/runs/"+accepted["run"]
+                self.assertEqual(accepted["status"],"running")
+                self.assertTrue(entered.wait(2))
+                self.assertEqual(self.get(path)["status"],"running")
+                self.assertTrue(self.get("/api/health")["operation_active"])
+                self.assertEqual(self.client.post(base+"/runs",auth=self.auth,json={"target":"validate"}).status_code,409)
+                self.assertEqual(self.client.get(path).status_code,401)
+                self.assertEqual(self.client.post(base+"/runs/wrong/cancel",auth=self.auth,json={}).status_code,409)
+                self.assertTrue(self.post(path+"/cancel",json={})["requested"])
+            finally:
+                release.set()
+            self.assertEqual(terminal(path)["status"],"cancelled")
+        self.post(path+"/resume",json={})
+        row=terminal(path)
+        self.assertEqual(row["status"],"complete")
+        self.assertEqual(row["stages"]["validate"]["output"]["scene_count"],len(scenes))
+        self.assertEqual(len(row["attempts"]),2)
+        self.assertEqual(self.get(base+"/runs")[0]["id"],row["id"])
+        response=self.client.get(path+"/events",auth=self.auth)
+        self.assertEqual(response.status_code,200)
+        self.assertIn("event: state",response.text)
+        self.assertIn('"status": "complete"',response.text)
+
+    def test_blank_storyboard_never_submits_gpu(self):
+        import time
+        from unittest.mock import patch
+        p=self.post("/api/projects",json={"name":"Blank storyboard"})
+        base="/api/projects/"+p["id"]
+        b=io.BytesIO()
+        with wave.open(b,"wb") as w:
+            w.setnchannels(1);w.setsampwidth(2);w.setframerate(8000)
+            w.writeframes(bytes(16000))
+        self.post(base+"/assets/master",files={"file":("test.wav",b.getvalue(),"audio/wav")})
+        self.post(base+"/timeline",json={"seconds":1})
+        self.post(base+"/config",json={"flux":"test","model_inventory":{"flux":[{"target":"test"}]}})
+        with patch("music_studio.comfy.Comfy.generate") as gpu:
+            self.post(base+"/generate/image",json={})
+            deadline=time.monotonic()+5
+            while time.monotonic()<deadline and self.get("/api/health")["operation_active"]:
+                time.sleep(.02)
+            state=self.get("/api/operation")
+            self.assertEqual(state["status"],"failed")
+            self.assertIn("missing image scene direction",state["error"])
+            gpu.assert_not_called()
+
 if __name__=="__main__": unittest.main()
