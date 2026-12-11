@@ -58,3 +58,6 @@ Explicit Assign / refresh updates verified library references in the project and
 
 ## v0.7.6 — Automatic FLUX reference variants
 Resolve reference-count variants directly from the selected verified bundled base graph. Missing or incorrect entries in older project configurations no longer block generation. Keep selected model filenames and settings; reject incompatible custom graphs rather than silently substitute them. Check all five variants at startup. Add regression tests for missing and incorrect variant mappings. Live GPU validation pending.
+
+## v0.7.7 — Release-pinned startup
+Preserve stale enrollment diagnostics after reference replacement. Prior correction passed CPU CI (run 48106216222). Pin notebook source checkout to the exact backend release commit, verify checkout SHA and authenticated /api/build before exposing a tunnel, and import fresh code in a subprocess for bootstrap/readiness. Existing model files and project data are unchanged.
