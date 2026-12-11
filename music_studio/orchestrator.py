@@ -99,19 +99,17 @@ class Runs:
             row["attempts"].append(dict(started=time.time(),status="running"))
             publish()
             outputs={}
-            downstream_stale=False
             for stage in stages:
                 if cancel.is_set(): raise Cancelled()
                 row["stage"]=stage.name
                 # Stage callbacks recompute identity from current verified dependencies.
                 input_id=fingerprint(stage.inputs(copy.deepcopy(outputs)))
                 previous=row["stages"].get(stage.name,{})
-                if (not downstream_stale and previous.get("status")=="complete"
+                if (previous.get("status")=="complete"
                     and previous.get("input")==input_id
                     and stage.verify(previous.get("output"))):
                     outputs[stage.name]=previous["output"]
                     continue
-                downstream_stale=True
                 entry=dict(status="running",input=input_id,started=time.time())
                 row["stages"][stage.name]=entry
                 publish()
@@ -122,7 +120,7 @@ class Runs:
                 outputs[stage.name]=output
                 publish()
             row.update(status="complete",stage=None)
-        except (Cancelled,Blocked,Exception) as exc:
+        except Exception as exc:
             status="cancelled" if isinstance(exc,Cancelled) else "blocked" if isinstance(exc,Blocked) else "failed"
             row.update(status=status,error=str(exc) or status)
             entry=row["stages"].get(row["stage"])
