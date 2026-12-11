@@ -553,7 +553,7 @@ action("copy",copyDiagnostics);action("copyDiagnosticsTop",copyDiagnostics);
 action("downloadDiagnostics",async()=>{const url=URL.createObjectURL(new Blob([await diagnostics()],{type:"text/plain"}));const a=document.createElement("a");a.href=url;a.download="alina-diagnostics.txt";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
 
 // Unified simple controller: one run, one request in flight, reconnect without starting another.
-let simpleRun=null,simplePending=false,simpleEpoch=0,simpleStream=null,simpleTimer=null,simpleReviewKey="",simpleApproval=null;
+let simpleRun=null,simplePending=false,simpleEpoch=0,simpleStream=null,simpleTimer=null,simpleReviewKey="",simpleApproval=null,simpleRecovery=null;
 const stageLabels={timeline:"Timeline",production:"Production",storyboard:"Storyboard",validate:"Validation",vocals:"Vocals",image:"Keyframes",video:"Video clips",review:"Review",export:"Final assembly"};
 for(const el of document.querySelectorAll("main > details")){
  const title=el.querySelector("summary")?.textContent||"";
@@ -567,9 +567,9 @@ function simplePath(){return base()+"/runs/"+encodeURIComponent(simpleRun.id)}
 function activeRun(r){return r&&["pending","running"].includes(r.status)}
 function closeSimpleStream(){if(simpleStream)simpleStream.close();simpleStream=null;clearTimeout(simpleTimer)}
 function drawSimple(){
- const r=simpleRun,active=activeRun(r),review=r?.status==="blocked"&&r.stage==="review";
- $("simpleRun").disabled=!pid||simplePending||active||(review&&!simpleApproval);
- $("simpleRun").textContent=active?"Generating…":review?"Review & finish":r&&r.status!=="complete"?"Resume":"Generate Music Video";
+ const r=simpleRun,active=activeRun(r),review=r?.status==="blocked"&&r.stage==="review",recover=r?.status==="blocked"&&r.stage==="storyboard"&&!!$("simpleRecoveryChoice");
+ $("simpleRun").disabled=!pid||simplePending||active||(review&&!simpleApproval)||(recover&&!simpleRecovery);
+ $("simpleRun").textContent=active?"Generating…":review?"Review & finish":recover?"Apply selected storyboard & resume":r&&r.status!=="complete"?"Resume":"Generate Music Video";
  $("simpleCancel").hidden=!active;$("simpleCancel").disabled=simplePending;
  $("simpleConcept").disabled=active||simplePending;$("simpleConsent").disabled=active||simplePending;
  $("simpleStatus").textContent=simplePending?"Submitting request…":r?[r.status,stageLabels[r.stage],r.error].filter(Boolean).join(" · "):"Ready";
@@ -587,8 +587,26 @@ async function receiveSimple(row,epoch){
  if(!activeRun(row)){closeSimpleStream();if(row.status==="blocked"&&row.stage==="review"&&simpleReviewKey!==row.id+":"+row.revision){
  simpleReviewKey=row.id+":"+row.revision;const review=await api(simplePath()+"/review");if(epoch!==simpleEpoch)return;
  simpleApproval=review.approval;$("simpleReview").replaceChildren();
- for(const item of review.media.videos.scenes){const card=document.createElement("div");card.className="card";card.textContent=item.scene+" · "+item.version.slice(0,8);$("simpleReview").append(card)}
+ for(const item of review.media.videos.scenes){
+ const card=document.createElement("div");card.className="card";
+ const label=document.createElement("p");label.textContent=item.scene;
+ const image=review.media.images.scenes.find(i=>i.scene===item.scene);
+ const url=(kind,version)=>base()+"/results/"+encodeURIComponent(item.scene)+"/"+kind+"/"+encodeURIComponent(version);
+ card.append(label);
+ if(image){const img=document.createElement("img");img.loading="lazy";img.alt="Keyframe "+item.scene;img.src=url("image",image.version);card.append(img)}
+ const video=document.createElement("video");video.controls=true;video.preload="none";video.src=url("video",item.version);card.append(video);$("simpleReview").append(card)
+ }
  drawSimple();
+ }else if(row.status==="blocked"&&row.stage==="storyboard"&&simpleReviewKey!==row.id+":"+row.revision){
+ const key=row.id+":"+row.revision;
+ const candidates=await api(simplePath()+"/recovery");if(epoch!==simpleEpoch)return;
+ simpleReviewKey=key;simpleRecovery=null;$("simpleReview").replaceChildren();
+ if(candidates.length){
+ const select=document.createElement("select");select.id="simpleRecoveryChoice";select.append(option("","Select a saved storyboard"));
+ for(const candidate of candidates)select.append(option(candidate.id,candidate.type+" · "+candidate.id.slice(0,12)));
+ const preview=document.createElement("pre");select.onchange=()=>{simpleRecovery=select.value||null;const candidate=candidates.find(x=>x.id===simpleRecovery);preview.textContent=candidate?JSON.stringify(candidate.preview,null,2):"";drawSimple()};
+ const box=document.createElement("div");box.className="card";box.append(select,preview);$("simpleReview").append(box);
+ }drawSimple();
  }}
 }
 function followSimple(){closeSimpleStream();const epoch=simpleEpoch,path=simplePath();let source=new EventSource(path+"/events");simpleStream=source;
@@ -596,21 +614,21 @@ function followSimple(){closeSimpleStream();const epoch=simpleEpoch,path=simpleP
  source.onerror=()=>{source.close();if(epoch!==simpleEpoch||!activeRun(simpleRun))return;
  const tick=async()=>{if(epoch!==simpleEpoch)return;try{await receiveSimple(await api(path),epoch)}catch(e){$("simpleStatus").textContent="Reconnecting: "+e.message}if(epoch===simpleEpoch&&activeRun(simpleRun))simpleTimer=setTimeout(tick,1500)};simpleTimer=setTimeout(tick,500)};
 }
-async function loadSimple(){const epoch=++simpleEpoch;closeSimpleStream();simpleRun=null;simpleApproval=null;simpleReviewKey="";$("simpleReview").replaceChildren();$("simpleVideo").hidden=true;$("simpleDownload").hidden=true;
+async function loadSimple(){const epoch=++simpleEpoch;closeSimpleStream();simpleRun=null;simpleApproval=null;simpleRecovery=null;simpleReviewKey="";$("simpleReview").replaceChildren();$("simpleVideo").hidden=true;$("simpleDownload").hidden=true;
  $("simpleProject").textContent=data?.name||"Project";$("simpleConcept").value=$("brief-concept").value;const rows=await api(base()+"/runs");if(epoch!==simpleEpoch)return;
  const recent=rows.find(r=>r.options.target==="export");if(recent){await receiveSimple(recent,epoch);if(activeRun(recent))followSimple()}else drawSimple();
 }
 $("simpleRun").onclick=async()=>{if(simplePending||activeRun(simpleRun))return;simplePending=true;drawSimple();try{
  let path=base();let response;
- if(simpleRun&&simpleRun.status!=="complete"){response=await api(simplePath()+"/resume",simpleApproval?{approved_media:simpleApproval}:{})}
+ if(simpleRun&&simpleRun.status!=="complete"){response=await api(simplePath()+"/resume",simpleApproval?{approved_media:simpleApproval}:simpleRecovery?{recovery:simpleRecovery}:{})}
  else{const brief=readBrief();brief.concept=$("simpleConcept").value;await api(path+"/creative-brief",brief);
  response=await api(path+"/runs",{target:"export",model:$("geminiModel").value||"gemini-3.5-flash-lite",consent:$("simpleConsent").checked,send_audio:$("geminiAudio").checked,send_references:$("geminiRefs").checked,height:Number($("simpleHeight").value)});}
- simpleRun={id:response.run,project:pid,status:"running",stages:{}};simpleApproval=null;followSimple();
+ simpleRun={id:response.run,project:pid,status:"running",stages:{}};simpleApproval=null;simpleRecovery=null;$("simpleReview").replaceChildren();followSimple();
  }catch(e){msg(e.message)}finally{simplePending=false;drawSimple()}};
 $("simpleCancel").onclick=async()=>{try{await api(simplePath()+"/cancel",{})}catch(e){msg(e.message)}};
 let nextHardware=0;
 async function updateHardware(){if(Date.now()<nextHardware)return;nextHardware=Date.now()+30000;try{const d=await api("/api/telemetry"),gib=n=>n==null?"unknown":(n/1073741824).toFixed(1)+" GiB";$("hardware").textContent=[...d.gpus.map(g=>g.name+" · VRAM "+g.used_mib+"/"+g.total_mib+" MiB · GPU "+g.utilization+"% · "+g.temperature+"°C"),"RAM available "+gib(d.ram_available)+" / "+gib(d.ram_total),"SSD free "+gib(d.disk_free)+" / "+gib(d.disk_total)].join(" | ")}catch(e){$("hardware").textContent="Telemetry unavailable"}}
-async function poll(){void updateHardware();try{let s=await api("/api/operation");$("status").textContent=s.status+" "+(s.kind||"")+" "+(s.error||"");$("logs").textContent=s.logs.join("\n");await updateDirectorOperation(s);if(s.status==="running"&&["image","video"].includes(s.kind)){try{const p=await api("/api/comfy-progress");$("comfyProgress").textContent=p.lines.join("\n")}catch(e){$("comfyProgress").textContent=e.message}}if(pid){let q=await Promise.all(["image","video"].map(k=>api(base()+"/queue/"+k)));let text=q.map((v,i)=>["Images","Videos"][i]+": "+v.items.map(x=>x.scene+" "+x.status+(x.error?" ("+x.error+")":"")).join(" | ")).join("\n");if(text!==lastQueue){$("queue").textContent=text;lastQueue=text}
+async function poll(){void updateHardware();try{let s=await api("/api/operation");$("status").textContent=s.status+" "+(s.kind||"")+" "+(s.error||"");$("logs").textContent=s.logs.join("\n");await updateDirectorOperation(s);if(s.status==="running"&&["image","video"].includes(s.kind)){try{const p=await api("/api/comfy-progress");$("comfyProgress").textContent=p.lines.join("\n")}catch(e){$("comfyProgress").textContent=e.message}}if(pid){let q=await Promise.all(["image","video"].map(k=>api(base()+"/queue/"+k)));let text=q.map((v,i)=>["Images","Videos"][i]+": "+v.items.map(x=>x.scene+" "+x.status+(x.error?" ("+x.error+")":"")).join(" | ")).join("\n");if(text!==lastQueue){$("queue").textContent=text;lastQueue=text}if(activeRun(simpleRun)&&s.run===simpleRun.id){const kind=s.stage;if(kind==="image"||kind==="video"){const items=q[kind==="image"?0:1].items;const done=items.filter(i=>i.status==="complete").length;$("simpleStatus").textContent=stageLabels[kind]+" · "+done+"/"+items.length+" complete";}}
 if(!document.body.classList.contains("simple"))await refreshHistory();
 if(s.project===pid&&s.kind==="vocals"&&s.status==="complete"){let latest=await api(base());let key=latest.assets.vocals?.sha256;if(key&&key!==data.assets.vocals?.sha256){data.assets=latest.assets;await loadWaves();msg("Vocals ready")}}
 if(s.project===pid&&s.export&&s.export!==lastExport){lastExport=s.export;await exportsList();$("exports").value=s.export;showExport(s.export)}}}catch(e){msg(e.message)}finally{setTimeout(poll,2500)}}
