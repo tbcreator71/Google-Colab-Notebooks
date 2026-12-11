@@ -99,11 +99,12 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         if defaults.exists(): return json.loads(defaults.read_text())
         return {}
 
-    def launch(pid,kind,fn):
+    def launch(pid,kind,fn,run_id=None):
         nonlocal completed_draft,completed_proposal
         if not operation.acquire(blocking=False): raise HTTPException(409,'Operation already active')
         queue.cancel_event.clear()
         state.clear(); state.update(status='running',project=pid,kind=kind)
+        if run_id is not None: state['run']=run_id
         def worker():
             nonlocal completed_draft,completed_proposal
             try:
@@ -134,8 +135,13 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             except Exception as exc:
                 logs.append(str(exc)); state.update(status='failed',error=str(exc))
             finally: operation.release()
-        threading.Thread(target=worker,daemon=True).start()
-        return dict(state)
+        accepted=dict(state)
+        try: threading.Thread(target=worker,daemon=True).start()
+        except Exception:
+            operation.release()
+            state.update(status='failed',error='Unable to start worker')
+            raise
+        return accepted
 
     def ensure_idle():
         if operation.locked(): raise HTTPException(409,'Wait for active operation to finish')
@@ -743,7 +749,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         def notify(updated):
             state.update(run=rid,stage=updated.get("stage"))
         result=launch(pid,"unified",lambda:runs.execute(pid,rid,validation_stages(pid),
-            run_anchor(pid),queue.cancel_event,notify))
+            run_anchor(pid),queue.cancel_event,notify),run_id=rid)
         return {**result,"run":rid}
 
     @app.post("/api/projects/{pid}/runs")
