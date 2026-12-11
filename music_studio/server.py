@@ -19,7 +19,7 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline, require_scene_prompt
 from .orchestrator import Runs, Stage, Blocked
-from .preparation import prepare_timeline, verify_timeline, prepare_storyboard, missing_direction, storyboard_identity
+from .preparation import prepare_timeline, verify_timeline, prepare_storyboard, prepare_production, missing_direction, storyboard_identity, exact_drafts, preserves_authored
 from .store import fingerprint
 from fastapi.responses import StreamingResponse
 import asyncio
@@ -725,7 +725,10 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                 "direction":current.get("visual_direction"),
                 "config":fingerprint(config(pid))}
         if target=="validate": anchor["scenes"]=fingerprint(current["scenes"])
-        else: anchor["assets"]=current["assets"]
+        else:
+            anchor["assets"]=current["assets"]
+            # The production stage may create its own immutable bible revision.
+            anchor.pop("production_revision")
         return anchor
 
     def validation_stages(pid):
@@ -756,15 +759,24 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             return generate_gemini(director,pid,gemini_key,model=options["model"],selected=ids,
                 consent=True,send_audio=options["send_audio"],send_references=options["send_references"],
                 cancel=queue.cancel_event,log=comfy.log)
+        def propose():
+            if not options.get("consent"): raise Blocked("Authorize Gemini planning to prepare the production")
+            if not gemini_key: raise Blocked("Configure GEMINI_API_KEY in Colab Secrets")
+            return propose_production(project,pid,gemini_key,options["model"],director.brief(pid),True,
+                cancel=queue.cancel_event,log=comfy.log)
         def storyboard(_,cancel):
-            return prepare_storyboard(project,director,pid,cancel,generate)
+            return prepare_storyboard(project,director,pid,cancel,generate, row.get("recovery"))
+        def verify_production(output):
+            return isinstance(output,dict) and output.get("revision")==productions.current(pid)["revision"]
         def verify_storyboard(output):
             return isinstance(output,dict) and output.get("storyboard")==storyboard_identity(project,pid) and not missing_direction(project,pid)
         return [
             Stage("timeline",lambda _:project.read(pid)["assets"].get("master"),
                   lambda _,cancel:prepare_timeline(project,director,pid,cancel),
                   lambda output:verify_timeline(project,pid,output)),
-            Stage("storyboard",lambda deps:{"timeline":deps["timeline"],"anchor":run_anchor(pid,"storyboard"),"options":options},
+            Stage("production",lambda deps:{"timeline":deps["timeline"],"anchor":run_anchor(pid,"storyboard")},
+                  lambda _,cancel:prepare_production(project,pid,cancel,propose),verify_production),
+            Stage("storyboard",lambda deps:{"timeline":deps["timeline"],"production":deps["production"],"anchor":run_anchor(pid,"storyboard"),"options":options,"recovery":row.get("recovery")},
                   storyboard,verify_storyboard),
         ]+validation_stages(pid)
 
@@ -805,12 +817,36 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     def read_run(pid:str,rid:str):
         return runs.read(pid,rid)
 
+    @app.get("/api/projects/{pid}/runs/{rid}/recovery")
+    def run_recovery(pid:str,rid:str):
+        row=runs.read(pid,rid)
+        if row["status"]!="blocked" or row["stage"]!="storyboard": return []
+        missing=missing_direction(project,pid)
+        candidates=[]
+        for draft in exact_drafts(project,director,pid,queue.cancel_event):
+            if preserves_authored(project,pid,draft["plan"],missing):
+                candidates.append({"id":draft["cache_key"],"type":"draft","preview":director.preview(pid,draft["plan"])})
+        if project.read(pid).get("production_revision"):
+            for checkpoint in recover_shot_checkpoints(director,pid):
+                recovered=recover_shot_checkpoints(director,pid,checkpoint["checkpoint"])
+                if preserves_authored(project,pid,recovered["plan"],missing):
+                    candidates.append({"id":checkpoint["checkpoint"],"type":"checkpoint","preview":recovered["preview"]})
+        return candidates
+
     @app.post("/api/projects/{pid}/runs/{rid}/resume")
-    def resume_run(pid:str,rid:str):
+    def resume_run(pid:str,rid:str,data:dict=None):
         with lock:
             ensure_idle()
             row=runs.read(pid,rid)
             if row["anchor"]!=run_anchor(pid,row["options"]["target"]): raise Conflict("Production inputs changed; start a new run")
+            data=data or {}
+            if set(data)-{"recovery"}: raise ValueError("Unknown resume options")
+            if "recovery" in data:
+                if row["status"]!="blocked" or row["stage"]!="storyboard": raise Conflict("Run is not awaiting storyboard review")
+                choice=identifier(data["recovery"])
+                if not any(item["id"]==choice for item in run_recovery(pid,rid)): raise Conflict("Recovery choice is no longer compatible")
+                row["recovery"]=choice
+                runs.save(row)
             return launch_run(pid,row)
 
     @app.post("/api/projects/{pid}/runs/{rid}/cancel")
