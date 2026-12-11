@@ -48,6 +48,19 @@ class MediaIntegration(unittest.TestCase):
         self.assertEqual(probe(output,"v"),Fraction(2))
         self.assertLessEqual(abs(probe(output,"a")-Fraction(2)),Fraction(1,20))
 
+    def test_project_export_reuses_verified_output(self):
+        clip=self.root/"source.mp4"
+        subprocess.run(["ffmpeg","-v","error","-f","lavfi","-i","color=c=blue:s=320x180:r=25:d=1","-c:v","libx264","-pix_fmt","yuv420p",str(clip)],check=True,timeout=30)
+        inputs={s["id"]:{"seed":i} for i,s in enumerate(self.scenes)}
+        for sid,identity in inputs.items():
+            self.project.commit_result(self.pid,sid,"video",clip,identity)
+        first=self.project.export(self.pid,inputs,self.root,height=720)
+        self.assertEqual(self.project.export(self.pid,inputs,self.root,height=720),first)
+        first.write_bytes(b"corrupt")
+        repaired=self.project.export(self.pid,inputs,self.root,height=720)
+        self.assertNotEqual(first,repaired)
+        self.assertEqual(probe(repaired,"v"),Fraction(2))
+
 class PersistenceIntegration(unittest.TestCase):
     def test_artist_snapshot(self):
         from PIL import Image
