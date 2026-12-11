@@ -13,6 +13,7 @@ class ApiTests(unittest.TestCase):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root=Path(tmp.name)
+        self.root=root
         self.app=create_app(root/"projects",root/"work",root/"comfy","test-password-123456")
         self.client=TestClient(self.app)
         self.addCleanup(self.client.close)
@@ -151,7 +152,13 @@ class ApiTests(unittest.TestCase):
             w.writeframes(bytes(16000))
         self.post(base+"/assets/master",files={"file":("test.wav",b.getvalue(),"audio/wav")})
         self.post(base+"/timeline",json={"seconds":1})
-        self.post(base+"/config",json={"flux":"test","model_inventory":{"flux":[{"target":"test"}]}})
+        from music_studio.workflows import Workflows
+        from music_studio.flux_graph import register_flux
+        from unittest.mock import Mock
+        # Register a real workflow in the same project registry; no GPU needed.
+        registry=Workflows(self.root/"projects"/"_workflows",Mock())
+        version=register_flux(registry,{"transformer":"t","encoder":"e","vae":"v"},"test",2)
+        self.post(base+"/config",json={"flux":version,"model_inventory":{"flux":[{"target":"test"}]}})
         with patch("music_studio.comfy.Comfy.generate") as gpu:
             self.post(base+"/generate/image",json={})
             deadline=time.monotonic()+5
