@@ -26,7 +26,7 @@
 <details><summary>Alternative: external director JSON exchange</summary><button id="packet">Download planning packet</button><button id="copyPacket">Copy packet and instructions</button><p><label>Import storyboard JSON <input id="directorFile" type="file" accept=".json,application/json"></label></p><p>Imported JSON appears in the review field above.</p></details>
 </details><details class="fold-panel"> <summary>5. Review and edit scenes</summary><button id="expandScenes">Expand scenes</button><button id="collapseScenes">Collapse scenes</button><button id="selectAll">Select all</button><button id="selectNone">Select none</button><label>Scene seconds <input id="seconds" type="number" min=".5" max="60" step=".5" value="5"></label><button id="segment">Create timeline</button><button id="save">Save edits</button><button id="suggestModes">Suggest scene modes</button><button id="applyModes">Classify unassigned scenes</button><pre id="modeSuggestions"></pre><div id="scenes"></div></details>
 <details><summary>Advanced workflow configuration</summary><p>Register a reviewed API graph and its bindings using the JSON record described in workflow_setup.md.</p><textarea id="workflow" placeholder='{"mode":"a2v","graph":{},"bindings":{},"output_node":"...","provenance":{}}'></textarea><button id="register">Register workflow</button><p>Project generation configuration (workflow versions, reference roles, settings and model inventory).</p><textarea id="config">{}</textarea><button id="saveConfig">Save configuration</button></details>
-<details class="fold-panel"> <summary>6. Generate keyframes, then videos</summary><p>Generate keyframes first. Review the images, then generate video clips using the selected scenes.</p><button id="images">Generate keyframes</button><button id="videos">Generate videos</button><label><input id="force" type="checkbox">Regenerate selected scenes</label><button id="cancel">Cancel generation</button><p id="status"></p><pre id="queue"></pre><h3>ComfyUI execution progress</h3><pre id="comfyProgress">No active generation</pre></details>
+<details class="fold-panel"> <summary>6. Generate keyframes, then videos</summary><p>Generate keyframes first. Review the images, then generate video clips using the selected scenes.</p><p id="storyboardReadiness" role="status"></p><button id="images">Generate keyframes</button><button id="videos">Generate videos</button><label><input id="force" type="checkbox">Regenerate selected scenes</label><button id="cancel">Cancel generation</button><p id="status"></p><pre id="queue"></pre><h3>ComfyUI execution progress</h3><pre id="comfyProgress">No active generation</pre></details>
 <details class="fold-panel"> <summary>7. Assemble and download music video</summary><select id="height"><option>720</option><option selected>1080</option><option>2160</option></select><button id="export">Assemble export</button><select id="exports"></select><button id="view">Open export</button><video id="preview" controls preload="metadata"></video><a id="download" hidden>Download video</a></details>
 <details class="fold-panel"> <summary>Runtime hardware</summary><p id="hardware">Reading hardware...</p></details><details class="fold-panel"> <summary>Live console</summary><button id="copy">Copy diagnostic log</button><pre id="logs"></pre></details>
 </main><script>
@@ -226,7 +226,7 @@ action("directorPreview",async()=>{
  if(pid!==current||$("directorJson").value!==raw)return;
  showDirectorPreview(result,raw)
 });
-action("directorApply",async()=>{if(previewText!==$("directorJson").value)throw Error("Preview this storyboard first");if(JSON.stringify(data.scenes)!==directorSavedScenes||JSON.stringify(readBrief())!==directorSavedBrief)throw Error("Unsaved edits detected; save them and export a fresh packet first");await api(base()+"/director/import-apply",JSON.parse(previewText));resetDirectorPreview();await load(pid);msg("Storyboard imported. Review scenes before generating media.")});
+action("directorApply",async()=>{if(previewText!==$("directorJson").value)throw Error("Preview this storyboard first");if(JSON.stringify(data.scenes)!==directorSavedScenes||JSON.stringify(readBrief())!==directorSavedBrief)throw Error("Unsaved edits detected; save them and export a fresh packet first");await api(base()+"/director/import-apply",JSON.parse(previewText));resetDirectorPreview();await load(pid);msg("Storyboard applied. "+data.scenes.filter(s=>!missingSceneDirection(s,"image")).length+"/"+data.scenes.length+" scenes ready for keyframes.")});
 action("directorRestore",async()=>{const v=$("directorRevisions").value;if(!v)throw Error("No saved revision");if(!confirm("Restore this storyboard? Generated media will be retained."))return;await api(base()+"/director/restore",{version:v,base_revision:restoreRevision});resetDirectorPreview();await load(pid);msg("Storyboard restored")});
 action("expandPanels",()=>document.querySelectorAll(".fold-panel").forEach(d=>d.open=true));
 action("collapsePanels",()=>document.querySelectorAll(".fold-panel").forEach(d=>d.open=false));
@@ -448,6 +448,7 @@ function drawWaves(){
 $("wave").onclick=e=>{let d=waveData.master;if(d){let r=$("wave").getBoundingClientRect();$("audio").currentTime=(e.clientX-r.left)/r.width*d.duration}};
 $("audio").addEventListener("timeupdate",drawWaves);
 function render(){
+updateStoryboardReadiness();
 $("segment").disabled=!!data.scenes.length;$("segment").title=data.scenes.length?"Existing timeline is retained; edit existing scenes.":"Create initial timeline";
 $("attachedArtist").textContent=data.artist?"Project identity: "+data.artist.name+" · "+Object.keys(data.artist.references).join(", "):"No artist identity assigned to this project.";
 $("assets").replaceChildren();
@@ -513,7 +514,19 @@ action("segment",async()=>{await api(base()+"/timeline",{seconds:Number($("secon
 action("save",async()=>{await api(base()+"/timeline",{scenes:data.scenes});directorSavedScenes=JSON.stringify(data.scenes);resetDirectorPreview();msg("Timeline saved")});
 action("register",async()=>{let r=await api("/api/workflows",JSON.parse($("workflow").value));msg("Registered: "+r.version)});
 action("saveConfig",async()=>{await api(base()+"/config",JSON.parse($("config").value));msg("Configuration saved")});
-async function generate(kind){await api(base()+"/timeline",{scenes:data.scenes});let ids=data.scenes.filter((s,i)=>document.querySelectorAll(".pick")[i].checked).map(s=>s.id);if(!ids.length)throw Error("Select scenes");await api(base()+"/generate/"+kind,{scenes:ids,force:$("force").checked})}
+function missingSceneDirection(s,kind){return !s.shot&&!(s[kind==="image"?"image_prompt":"video_prompt"]||s.prompt||"").trim()}
+function updateStoryboardReadiness(){
+ const missing=data.scenes.filter(s=>missingSceneDirection(s,"image"));
+ $("storyboardReadiness").textContent=missing.length?missing.length+" of "+data.scenes.length+" scenes have no visual direction. Recover and apply a storyboard in 4D before generating these scenes.":data.scenes.length+" scenes have visual direction.";
+}
+async function generate(kind){
+ let selected=data.scenes.filter((s,i)=>document.querySelectorAll(".pick")[i].checked);
+ if(!selected.length)throw Error("Select scenes");
+ const missing=selected.filter(s=>missingSceneDirection(s,kind));
+ if(missing.length){$("director").open=true;$("directorJson").closest("details").open=true;throw Error(missing.length+" selected scenes have no "+kind+" direction. Recover and apply the storyboard in section 4D first. No GPU work submitted.")}
+ await api(base()+"/timeline",{scenes:data.scenes});
+ await api(base()+"/generate/"+kind,{scenes:selected.map(s=>s.id),force:$("force").checked})
+}
 action("images",()=>generate("image"));action("videos",()=>generate("video"));action("cancel",()=>api("/api/cancel",{}));
 action("export",async()=>{await api(base()+"/timeline",{scenes:data.scenes});await api(base()+"/export",{height:Number($("height").value)})});
 action("view",()=>showExport($("exports").value));async function diagnostics(){
