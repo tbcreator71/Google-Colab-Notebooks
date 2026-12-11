@@ -3,7 +3,9 @@
 <style>
 .fold-panel>summary{cursor:pointer;font-size:19px;font-weight:600;padding:4px 0}.fold-panel[open]>summary{margin-bottom:14px}.step.fold-panel{margin:8px 0;padding:12px;background:#1b202b}.step.fold-panel>summary{font-size:17px}.scene-fold{margin:0;padding:10px;min-width:0}.scene-fold>summary{cursor:pointer;font-size:15px}.scene-fold>summary input{vertical-align:middle}.scene-fold:not([open]) .card{display:none}#scenes{align-items:start}.fold-tools{display:flex;flex-wrap:wrap;gap:4px}
 *{box-sizing:border-box}body{margin:0;background:#11141b;color:#e9e9ef;font:15px system-ui}main{max-width:1250px;margin:auto;padding:24px}section,details{background:#1b202b;border:1px solid #343b49;border-radius:10px;padding:18px;margin:16px 0}h1,h2{margin:0 0 14px}h2{font-size:19px}input,select,textarea,button{font:inherit;background:#262d3b;color:inherit;border:1px solid #465063;border-radius:5px;padding:9px;margin:3px}button{cursor:pointer;background:#384d70}button:disabled{opacity:.5;cursor:default}textarea{width:98%;min-height:80px}audio,video{width:100%;max-height:480px}img{max-width:160px;max-height:100px}#scenes{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}.card{border:1px solid #465063;padding:12px;border-radius:8px}.card input[type=number]{width:100px}pre{white-space:pre-wrap;max-height:260px;overflow:auto}#message{min-height:24px;color:#ffcb86}a{color:#a5c9ff}label{display:inline-block}small{color:#aab4c7}
-.step{border-top:1px solid #465063;padding:16px 0}.step h3{margin:0 0 10px;font-size:17px}.modelrow{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.modelrow select{min-width:min(360px,100%);max-width:100%}.job{background:#11141b;border-radius:6px;padding:10px;margin-top:12px}#geminiStatus{color:#a5c9ff}#generateStoryboard,#directorApply,#images,#videos,#export{background:#345e86;font-weight:600}#message{position:sticky;top:0;background:#11141b;z-index:3;padding:6px} </style><main><h1>ALINA / Music Video Studio</h1><p><a href="/comfy/" target="_blank" rel="noopener">Open native ComfyUI (experimental)</a></p><p id="buildVersion"><small>Studio v0.7.8 · checking backend revision...</small></p><div id="message" role="status"></div><div class="fold-tools"><button id="expandPanels">Expand sections</button><button id="collapsePanels">Collapse sections</button></div><button id="copyDiagnosticsTop">Copy diagnostic log</button><button id="downloadDiagnostics">Download diagnostic log</button><small id="diagnosticStatus" role="status"></small><textarea id="diagnosticFallback" hidden readonly aria-label="Diagnostic log for manual copy"></textarea>
+.step{border-top:1px solid #465063;padding:16px 0}.step h3{margin:0 0 10px;font-size:17px}.modelrow{display:flex;flex-wrap:wrap;align-items:center;gap:8px}.modelrow select{min-width:min(360px,100%);max-width:100%}.job{background:#11141b;border-radius:6px;padding:10px;margin-top:12px}#geminiStatus{color:#a5c9ff}#generateStoryboard,#directorApply,#images,#videos,#export{background:#345e86;font-weight:600}#message{position:sticky;top:0;background:#11141b;z-index:3;padding:6px}  
+.simple-only{display:none}body.simple .simple-only{display:block}body.simple .advanced-only{display:none!important}.simple-actions{display:flex;flex-wrap:wrap;gap:8px;align-items:center}.simple-actions button{margin:0}#simpleRun{background:#345e86;font-weight:600}#simpleStages{display:flex;flex-wrap:wrap;gap:8px;padding:0;list-style:none}#simpleStages li{padding:7px 10px;border:1px solid #465063;border-radius:6px}#simpleStages li[data-status=complete]{border-color:#58946c}#simpleStages li[data-status=running]{border-color:#83b5fa}#simpleReview{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));gap:10px}#simpleReview video{max-height:180px}#simpleReview img{max-width:100%;max-height:180px}#simpleStatus{overflow-wrap:anywhere}input,select,textarea{max-width:100%}@media(max-width:600px){main{padding:12px}section,details{padding:12px}#scenes{grid-template-columns:minmax(0,1fr)}h1{font-size:23px}.simple-actions button{min-height:44px}}
+</style><main><h1>ALINA / Music Video Studio</h1><p><a href="/comfy/" target="_blank" rel="noopener">Open native ComfyUI (experimental)</a></p><p id="buildVersion"><small>Studio v0.7.8 · checking backend revision...</small></p><div id="message" role="status"></div><div class="simple-actions"><button id="modeToggle" aria-pressed="false">Advanced mode</button></div><section id="simpleStudio" class="simple-only"><h2>Music video production</h2><p id="simpleProject">Open or create a project.</p><label>Creative direction<textarea id="simpleConcept" placeholder="Describe the music video"></textarea></label><p><label><input id="simpleConsent" type="checkbox">Allow Gemini to process creative direction and lyrics</label></p><label>Output resolution <select id="simpleHeight"><option>720</option><option selected>1080</option><option>2160</option></select></label><div class="simple-actions"><button id="simpleRun">Generate Music Video</button><button id="simpleCancel" hidden>Cancel</button></div><p id="simpleStatus" role="status" aria-live="polite"></p><ul id="simpleStages"></ul><div id="simpleReview"></div><video id="simpleVideo" controls preload="metadata" hidden></video><a id="simpleDownload" hidden>Download music video</a></section><div class="fold-tools"><button id="expandPanels">Expand sections</button><button id="collapsePanels">Collapse sections</button></div><button id="copyDiagnosticsTop">Copy diagnostic log</button><button id="downloadDiagnostics">Download diagnostic log</button><small id="diagnosticStatus" role="status"></small><textarea id="diagnosticFallback" hidden readonly aria-label="Diagnostic log for manual copy"></textarea>
 <details class="fold-panel" open> <summary>1. Open or create project</summary><select id="projects"></select><button id="open">Open</button><input id="name" placeholder="New project name"><button id="create">Create</button></details>
 <details class="fold-panel"> <summary>2. Assign artist identity</summary><select id="artists"></select><input id="artistName" placeholder="Artist name"><button id="createArtist">Create artist</button><div id="artistRefs"></div><input id="artistRole" value="reference_1" placeholder="Reference role"><input id="artistFile" type="file" accept="image/png,image/jpeg,image/webp"><button id="uploadArtist">Upload reference</button><button id="attachArtist">Assign / refresh project identity</button><details><summary>Facial identity enrollment (one time per artist)</summary><p>Choose an existing single-person portrait. Optional alternate must show the same artist.</p><label>Primary portrait <select id="identityPrimary"></select></label><label>Alternate portrait <select id="identityAlternate"></select></label><div id="identityPurposes"></div><button id="enrollIdentity">Enroll artist face</button><pre id="enrollmentStatus"></pre><small>Enrolled references guide scene-aware keyframes. Automatic image rejection is not enabled yet.</small></details><p id="attachedArtist"></p><button id="checkIdentity">Check project reference integrity</button><pre id="identityStatus"></pre><button id="assessKeyframes">Evaluate existing keyframes (CPU)</button><button id="previewConditioning">Preview scene reference selection</button><pre id="conditioningStatus"></pre><small>Projects retain the reference snapshot until explicitly refreshed. Project reference uploads override matching artist roles.</small></details><details class="fold-panel"> <summary>3. Upload song and vocals</summary><input id="role" value="master" placeholder="Asset role"><input id="file" type="file"><button id="upload">Upload</button><small>Roles: master, vocals, reference_1, reference_2, or a scene keyframe role.</small><div id="assets"></div><audio id="audio" controls preload="metadata"></audio><button id="separate">Extract vocals</button><label><input id="replaceVocals" type="checkbox">Replace existing vocals</label><p><small>Master waveform · click to seek · vertical lines mark scene boundaries</small></p><canvas id="wave" width="1200" height="130" style="width:100%;height:130px;background:#11141b"></canvas><p><small>Vocal waveform</small></p><canvas id="vocalWave" width="1200" height="80" style="width:100%;height:80px;background:#11141b"></canvas></details>
 <details class="fold-panel" id="director" open> <summary>4. Plan the music video</summary>
@@ -431,7 +433,7 @@ action("previewConditioning",async()=>{
  const rows=await api(base()+"/identity/conditioning");
  $("conditioningStatus").textContent=rows.map(r=>r.scene+" · "+(r.error||[r.framing,r.expectation,r.status,(r.references||[]).map(x=>x.role+" ("+x.kind+")").join(", ")].join(" · "))).join("\n");
 });
-async function load(id){if(!id)throw Error("Choose a project");pid=id;localStorage.setItem("alina-project",pid);data=await api(base());$("config").value=JSON.stringify(await api(base()+"/config"),null,2);render();await loadDirector();await loadProduction();historySignature="";await exportsList();await loadWaves();await checkIdentity();await refreshHistory()}
+async function load(id){if(!id)throw Error("Choose a project");pid=id;localStorage.setItem("alina-project",pid);data=await api(base());$("config").value=JSON.stringify(await api(base()+"/config"),null,2);render();await loadDirector();await loadProduction();historySignature="";await exportsList();await loadWaves();await checkIdentity();await refreshHistory();await loadSimple()}
 async function loadWaves(){
  const current=pid;
  for(const role of ["master","vocals"]){
@@ -549,10 +551,67 @@ async function copyDiagnostics(){
 }
 action("copy",copyDiagnostics);action("copyDiagnosticsTop",copyDiagnostics);
 action("downloadDiagnostics",async()=>{const url=URL.createObjectURL(new Blob([await diagnostics()],{type:"text/plain"}));const a=document.createElement("a");a.href=url;a.download="alina-diagnostics.txt";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
+
+// Unified simple controller: one run, one request in flight, reconnect without starting another.
+let simpleRun=null,simplePending=false,simpleEpoch=0,simpleStream=null,simpleTimer=null,simpleReviewKey="",simpleApproval=null;
+const stageLabels={timeline:"Timeline",production:"Production",storyboard:"Storyboard",validate:"Validation",vocals:"Vocals",image:"Keyframes",video:"Video clips",review:"Review",export:"Final assembly"};
+for(const el of document.querySelectorAll("main > details")){
+ const title=el.querySelector("summary")?.textContent||"";
+ if(!/^[123]\\./.test(title))el.classList.add("advanced-only");
+}
+document.querySelector(".fold-tools").classList.add("advanced-only");
+function setMode(advanced){document.body.classList.toggle("simple",!advanced);$("modeToggle").textContent=advanced?"Simple mode":"Advanced mode";$("modeToggle").setAttribute("aria-pressed",String(advanced));localStorage.setItem("alina-mode",advanced?"advanced":"simple")}
+setMode(localStorage.getItem("alina-mode")==="advanced");
+$("modeToggle").onclick=()=>setMode(document.body.classList.contains("simple"));
+function simplePath(){return base()+"/runs/"+encodeURIComponent(simpleRun.id)}
+function activeRun(r){return r&&["pending","running"].includes(r.status)}
+function closeSimpleStream(){if(simpleStream)simpleStream.close();simpleStream=null;clearTimeout(simpleTimer)}
+function drawSimple(){
+ const r=simpleRun,active=activeRun(r),review=r?.status==="blocked"&&r.stage==="review";
+ $("simpleRun").disabled=!pid||simplePending||active||(review&&!simpleApproval);
+ $("simpleRun").textContent=active?"Generating…":review?"Review & finish":r&&r.status!=="complete"?"Resume":"Generate Music Video";
+ $("simpleCancel").hidden=!active;$("simpleCancel").disabled=simplePending;
+ $("simpleConcept").disabled=active||simplePending;$("simpleConsent").disabled=active||simplePending;
+ $("simpleStatus").textContent=simplePending?"Submitting request…":r?[r.status,stageLabels[r.stage],r.error].filter(Boolean).join(" · "):"Ready";
+ for(const [name,label] of Object.entries(stageLabels)){
+ let li=$("simple-stage-"+name);if(!li){li=document.createElement("li");li.id="simple-stage-"+name;$("simpleStages").append(li)}
+ let state=r?.stages?.[name]?.status||"pending";li.dataset.status=state;li.textContent=label+": "+state;
+ }
+ if(r?.status==="complete"&&r.stages?.export?.output){let url=base()+"/exports/"+r.stages.export.output.id;
+ if($("simpleVideo").getAttribute("src")!==url)$("simpleVideo").src=url;
+ $("simpleVideo").hidden=false;$("simpleDownload").hidden=false;$("simpleDownload").href=url;$("simpleDownload").download="ALINA-music-video.mp4"}
+}
+async function receiveSimple(row,epoch){
+ if(epoch!==simpleEpoch||row.project!==pid||simpleRun&&row.id!==simpleRun.id)return;
+ simpleRun=row;drawSimple();
+ if(!activeRun(row)){closeSimpleStream();if(row.status==="blocked"&&row.stage==="review"&&simpleReviewKey!==row.id+":"+row.revision){
+ simpleReviewKey=row.id+":"+row.revision;const review=await api(simplePath()+"/review");if(epoch!==simpleEpoch)return;
+ simpleApproval=review.approval;$("simpleReview").replaceChildren();
+ for(const item of review.media.videos.scenes){const card=document.createElement("div");card.className="card";card.textContent=item.scene+" · "+item.version.slice(0,8);$("simpleReview").append(card)}
+ drawSimple();
+ }}
+}
+function followSimple(){closeSimpleStream();const epoch=simpleEpoch,path=simplePath();let source=new EventSource(path+"/events");simpleStream=source;
+ source.addEventListener("state",e=>{receiveSimple(JSON.parse(e.data),epoch).catch(err=>msg(err.message))});
+ source.onerror=()=>{source.close();if(epoch!==simpleEpoch||!activeRun(simpleRun))return;
+ const tick=async()=>{if(epoch!==simpleEpoch)return;try{await receiveSimple(await api(path),epoch)}catch(e){$("simpleStatus").textContent="Reconnecting: "+e.message}if(epoch===simpleEpoch&&activeRun(simpleRun))simpleTimer=setTimeout(tick,1500)};simpleTimer=setTimeout(tick,500)};
+}
+async function loadSimple(){const epoch=++simpleEpoch;closeSimpleStream();simpleRun=null;simpleApproval=null;simpleReviewKey="";$("simpleReview").replaceChildren();$("simpleVideo").hidden=true;$("simpleDownload").hidden=true;
+ $("simpleProject").textContent=data?.name||"Project";$("simpleConcept").value=$("brief-concept").value;const rows=await api(base()+"/runs");if(epoch!==simpleEpoch)return;
+ const recent=rows.find(r=>r.options.target==="export");if(recent){await receiveSimple(recent,epoch);if(activeRun(recent))followSimple()}else drawSimple();
+}
+$("simpleRun").onclick=async()=>{if(simplePending||activeRun(simpleRun))return;simplePending=true;drawSimple();try{
+ let path=base();let response;
+ if(simpleRun&&simpleRun.status!=="complete"){response=await api(simplePath()+"/resume",simpleApproval?{approved_media:simpleApproval}:{})}
+ else{const brief=readBrief();brief.concept=$("simpleConcept").value;await api(path+"/creative-brief",brief);
+ response=await api(path+"/runs",{target:"export",model:$("geminiModel").value||"gemini-3.5-flash-lite",consent:$("simpleConsent").checked,send_audio:$("geminiAudio").checked,send_references:$("geminiRefs").checked,height:Number($("simpleHeight").value)});}
+ simpleRun={id:response.run,project:pid,status:"running",stages:{}};simpleApproval=null;followSimple();
+ }catch(e){msg(e.message)}finally{simplePending=false;drawSimple()}};
+$("simpleCancel").onclick=async()=>{try{await api(simplePath()+"/cancel",{})}catch(e){msg(e.message)}};
 let nextHardware=0;
 async function updateHardware(){if(Date.now()<nextHardware)return;nextHardware=Date.now()+30000;try{const d=await api("/api/telemetry"),gib=n=>n==null?"unknown":(n/1073741824).toFixed(1)+" GiB";$("hardware").textContent=[...d.gpus.map(g=>g.name+" · VRAM "+g.used_mib+"/"+g.total_mib+" MiB · GPU "+g.utilization+"% · "+g.temperature+"°C"),"RAM available "+gib(d.ram_available)+" / "+gib(d.ram_total),"SSD free "+gib(d.disk_free)+" / "+gib(d.disk_total)].join(" | ")}catch(e){$("hardware").textContent="Telemetry unavailable"}}
 async function poll(){void updateHardware();try{let s=await api("/api/operation");$("status").textContent=s.status+" "+(s.kind||"")+" "+(s.error||"");$("logs").textContent=s.logs.join("\n");await updateDirectorOperation(s);if(s.status==="running"&&["image","video"].includes(s.kind)){try{const p=await api("/api/comfy-progress");$("comfyProgress").textContent=p.lines.join("\n")}catch(e){$("comfyProgress").textContent=e.message}}if(pid){let q=await Promise.all(["image","video"].map(k=>api(base()+"/queue/"+k)));let text=q.map((v,i)=>["Images","Videos"][i]+": "+v.items.map(x=>x.scene+" "+x.status+(x.error?" ("+x.error+")":"")).join(" | ")).join("\n");if(text!==lastQueue){$("queue").textContent=text;lastQueue=text}
-await refreshHistory();
+if(!document.body.classList.contains("simple"))await refreshHistory();
 if(s.project===pid&&s.kind==="vocals"&&s.status==="complete"){let latest=await api(base());let key=latest.assets.vocals?.sha256;if(key&&key!==data.assets.vocals?.sha256){data.assets=latest.assets;await loadWaves();msg("Vocals ready")}}
 if(s.project===pid&&s.export&&s.export!==lastExport){lastExport=s.export;await exportsList();$("exports").value=s.export;showExport(s.export)}}}catch(e){msg(e.message)}finally{setTimeout(poll,2500)}}
 (async()=>{try{await Promise.all([projects(),loadArtists()]);let saved=localStorage.getItem("alina-project");if(saved&&Array.from($("projects").options).some(o=>o.value===saved)){$("projects").value=saved;await load(saved)}}catch(e){msg(e.message)}poll()})();
