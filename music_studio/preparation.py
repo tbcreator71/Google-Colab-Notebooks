@@ -98,12 +98,13 @@ def prepare_storyboard(project,director,pid,cancel,generate=None,recovery=None):
     if any(row["locked"] for row in missing):
         raise Blocked("Locked scenes have incomplete direction; review those scenes before continuing")
     drafts=[r for r in exact_drafts(project,director,pid,cancel) if preserves_authored(project,pid,r["plan"],missing)]
-    if len(drafts)==1:
+    chosen=next((r for r in drafts if r["cache_key"]==recovery),None) if recovery else (drafts[0] if len(drafts)==1 else None)
+    if chosen:
         check_cancel(cancel)
-        director.apply(pid,drafts[0]["plan"])
+        director.apply(pid,chosen["plan"])
         if missing_direction(project,pid): raise Blocked("Recovered draft still has incomplete scene direction")
-        return {"storyboard":storyboard_identity(project,pid),"source":"saved_draft","draft":drafts[0]["cache_key"]}
-    if len(drafts)>1: raise Blocked("Multiple compatible completed drafts exist; choose the intended storyboard")
+        return {"storyboard":storyboard_identity(project,pid),"source":"saved_draft","draft":chosen["cache_key"]}
+    if len(drafts)>1 and not recovery: raise Blocked("Multiple compatible completed drafts exist; choose the intended storyboard")
     current=project.read(pid)
     if current.get("production_revision"):
         candidates=recover_shot_checkpoints(director,pid)
@@ -117,6 +118,7 @@ def prepare_storyboard(project,director,pid,cancel,generate=None,recovery=None):
             director.apply(pid,result["plan"])
             if missing_direction(project,pid): raise Blocked("Recovered shot plan still has incomplete scene direction")
             return {"storyboard":storyboard_identity(project,pid),"source":"reviewed_checkpoint","draft":recovery}
+    if recovery: raise Blocked("Reviewed storyboard is no longer available or compatible")
     if generate is None: raise Blocked("Storyboard required; authorize Gemini planning or import a saved plan")
     # Existing authored scenes must not be silently replaced to fill missing rows.
     ids=[row["scene"] for row in missing]
