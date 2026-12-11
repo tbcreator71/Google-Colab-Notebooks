@@ -6,6 +6,9 @@ from .orchestrator import Blocked
 from .pipeline import require_scene_prompt
 from .prompt_compiler import resolve_production
 from .gemini_director import recover_shot_checkpoints
+from .production import Productions
+from .director import effective_prompt
+import json
 
 def check_cancel(cancel):
     if cancel.is_set(): raise Cancelled()
@@ -47,7 +50,46 @@ def missing_direction(project,pid):
 def storyboard_identity(project,pid):
     return fingerprint(project.read(pid)["scenes"])
 
-def prepare_storyboard(project,director,pid,cancel,generate=None):
+def prepare_production(project,pid,cancel,propose=None):
+    check_cancel(cancel)
+    service=Productions(project)
+    current=service.current(pid)
+    if current["revision"]:
+        return {"revision":current["revision"],"source":"existing"}
+    # A complete legacy storyboard remains usable without schema migration.
+    if not missing_direction(project,pid):
+        return {"revision":None,"source":"legacy"}
+    if propose is None: raise Blocked("Authorize creative planning to prepare the production")
+    proposal=propose()
+    check_cancel(cancel)
+    saved=service.save(pid,proposal["bible"],proposal["base_revision"])
+    return {"revision":saved["revision"],"source":"generated"}
+
+def exact_drafts(project,director,pid,cancel):
+    folder=project.project(pid)/"gemini-drafts"
+    valid=[]
+    for path in folder.glob("*.json"):
+        check_cancel(cancel)
+        if len(path.stem)!=64: continue
+        try:
+            row=json.loads(path.read_text())
+            if row.get("cache_key")!=path.stem: continue
+            director.validate(pid,row["plan"])
+            valid.append(row)
+        except (ValueError,OSError,KeyError,TypeError): continue
+    return valid
+
+def preserves_authored(project,pid,plan,missing):
+    targets={r["scene"] for r in missing}
+    previous={s["id"]:s for s in project.read(pid)["scenes"]}
+    for row in plan["scenes"]:
+        old=previous[row["id"]]
+        if old.get("locked") or row["id"] in targets: continue
+        if any(old.get(k)!=v for k,v in row.items()):
+            return False
+    return True
+
+def prepare_storyboard(project,director,pid,cancel,generate=None,recovery=None):
     """Reuse complete authored scenes. Never silently apply provenance-free checkpoints."""
     check_cancel(cancel)
     missing=missing_direction(project,pid)
@@ -55,12 +97,26 @@ def prepare_storyboard(project,director,pid,cancel,generate=None):
         return {"storyboard":storyboard_identity(project,pid),"source":"existing"}
     if any(row["locked"] for row in missing):
         raise Blocked("Locked scenes have incomplete direction; review those scenes before continuing")
+    drafts=[r for r in exact_drafts(project,director,pid,cancel) if preserves_authored(project,pid,r["plan"],missing)]
+    if len(drafts)==1:
+        check_cancel(cancel)
+        director.apply(pid,drafts[0]["plan"])
+        if missing_direction(project,pid): raise Blocked("Recovered draft still has incomplete scene direction")
+        return {"storyboard":storyboard_identity(project,pid),"source":"saved_draft","draft":drafts[0]["cache_key"]}
+    if len(drafts)>1: raise Blocked("Multiple compatible completed drafts exist; choose the intended storyboard")
     current=project.read(pid)
     if current.get("production_revision"):
         candidates=recover_shot_checkpoints(director,pid)
         check_cancel(cancel)
         if candidates:
-            raise Blocked("A completed saved shot plan is available. Review its original creative settings before applying.")
+            if not recovery: raise Blocked("A completed saved shot plan is available. Review its original creative settings before applying.")
+            result=recover_shot_checkpoints(director,pid,recovery)
+            if not preserves_authored(project,pid,result["plan"],missing):
+                raise Blocked("Recovered shot plan would replace existing authored scenes")
+            check_cancel(cancel)
+            director.apply(pid,result["plan"])
+            if missing_direction(project,pid): raise Blocked("Recovered shot plan still has incomplete scene direction")
+            return {"storyboard":storyboard_identity(project,pid),"source":"reviewed_checkpoint","draft":recovery}
     if generate is None: raise Blocked("Storyboard required; authorize Gemini planning or import a saved plan")
     # Existing authored scenes must not be silently replaced to fill missing rows.
     ids=[row["scene"] for row in missing]
