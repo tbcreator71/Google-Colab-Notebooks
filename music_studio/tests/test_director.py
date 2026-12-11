@@ -19,6 +19,7 @@ class DirectorTests(unittest.TestCase):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root=Path(tmp.name)
+        self.root=root
         self.client=TestClient(create_app(root/"projects",root/"work",root/"comfy","director-test-password",gemini_key="mock-key"))
         self.addCleanup(self.client.close)
         self.auth=("studio","director-test-password")
@@ -289,5 +290,67 @@ class DirectorTests(unittest.TestCase):
     def test_auth(self):
         self.assertEqual(self.client.get(self.base+"/director/packet").status_code,401)
         self.assertEqual(self.client.post(self.base+"/director/import-apply",json={}).status_code,401)
+
+    def wait_run(self,path):
+        deadline=time.monotonic()+8
+        while time.monotonic()<deadline:
+            row=self.get(path)
+            if row["status"] in ("complete","failed","blocked","cancelled","interrupted") and not self.get("/api/health")["operation_active"]:
+                return row
+            time.sleep(.025)
+        self.fail("Unified run did not finish")
+
+    def test_unified_preparation_reuses_complete_storyboard(self):
+        plan=self.plan()
+        self.post(self.base+"/director/import-apply",plan)
+        before=self.get(self.base)
+        with patch("music_studio.server.generate_gemini") as generate, patch("music_studio.server.propose_production") as propose, patch("music_studio.preparation.separate") as separate:
+            start=self.post(self.base+"/runs",{"target":"storyboard"})
+            path=self.base+"/runs/"+start["run"]
+            row=self.wait_run(path)
+            self.assertEqual(row["status"],"complete",str(row))
+            self.assertEqual(row["stages"]["storyboard"]["output"]["source"],"existing")
+            self.assertTrue(row["stages"]["vocals"]["output"]["required"])
+            self.post(path+"/resume",{})
+            self.assertEqual(self.wait_run(path)["status"],"complete")
+            generate.assert_not_called()
+            propose.assert_not_called()
+            separate.assert_not_called()
+        self.assertEqual(self.get(self.base)["scenes"],before["scenes"])
+
+    def test_unified_preparation_blocks_without_consent(self):
+        with patch("music_studio.server.propose_production") as propose, patch("music_studio.server.generate_gemini") as generate:
+            start=self.post(self.base+"/runs",{"target":"storyboard"})
+            row=self.wait_run(self.base+"/runs/"+start["run"])
+            self.assertEqual(row["status"],"blocked",str(row))
+            self.assertEqual(row["stage"],"production")
+            propose.assert_not_called()
+            generate.assert_not_called()
+        self.assertEqual(self.get(self.base)["scenes"],self.original)
+
+    def test_unified_vocal_preparation_skip_and_alignment(self):
+        from music_studio.preparation import prepare_vocals
+        from music_studio.project import Project
+        from music_studio.orchestrator import Blocked
+        project=Project(self.root/"projects")
+        pid=self.base.rsplit("/",1)[1]
+        plan=self.plan()
+        for row in plan["scenes"]: row["mode"]="cinematic"
+        self.post(self.base+"/director/import-apply",plan)
+        cancel=threading.Event()
+        with patch("music_studio.preparation.separate") as separate:
+            self.assertEqual(prepare_vocals(project,pid,self.root/"work",cancel),{"required":False})
+            scenes=project.read(pid)["scenes"]
+            scenes[0]["mode"]="singing"
+            project.save_scenes(pid,scenes)
+            bad=self.root/"bad.wav"
+            with wave.open(str(bad),"wb") as w:
+                w.setnchannels(1);w.setsampwidth(2);w.setframerate(8000)
+                w.writeframes(bytes(8000))
+            old=project.asset(pid,"vocals",bad)
+            with self.assertRaisesRegex(Blocked,"differs from master"):
+                prepare_vocals(project,pid,self.root/"work",cancel)
+            self.assertEqual(project.read(pid)["assets"]["vocals"],old)
+            separate.assert_not_called()
 
 if __name__=="__main__": unittest.main()
