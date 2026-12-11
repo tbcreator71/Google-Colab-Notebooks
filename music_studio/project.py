@@ -5,7 +5,7 @@ import uuid
 import os
 from pathlib import Path
 from .store import Store, atomic_json, digest, identifier, fingerprint, validate_timeline
-from .media import master_frames, segment, probe, assemble
+from .media import master_frames, segment, probe, assemble, check_cancel
 
 class Project(Store):
     def asset(self, pid, role, source):
@@ -78,7 +78,10 @@ class Project(Store):
         return self.project(pid)/"results"/identifier(record["scene"])/identifier(record["kind"])/identifier(record["version"])/Path(record["file"]).name
 
     def export(self,pid,inputs_by_scene,work,height=1080,cancel=None,log=print):
+        check_cancel(cancel)
         data=self.read(pid)
+        self.asset_path(pid,"master")
+        if not data["scenes"]: raise ValueError("No scenes to export")
         clips={}
         versions={}
         for s in data["scenes"]:
