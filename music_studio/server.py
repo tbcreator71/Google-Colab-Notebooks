@@ -19,7 +19,7 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline, require_scene_prompt
 from .orchestrator import Runs, Stage, Blocked
-from .production_media import prepare_media, verify_media
+from .production_media import prepare_media, verify_media, media_snapshot
 from .preparation import prepare_timeline, verify_timeline, prepare_storyboard, prepare_production, missing_direction, storyboard_identity, exact_drafts, preserves_authored, prepare_vocals, verify_vocals
 from .store import fingerprint
 from fastapi.responses import StreamingResponse
@@ -798,7 +798,35 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                 lambda _,cancel:prepare_media(pipeline,pid,kind,config(pid),cancel,comfy.log),
                 lambda output:verify_media(pipeline,pid,kind,config(pid),output))
         result=[stage("image")]
-        if target=="video": result.append(stage("video"))
+        if target in ("video","export"): result.append(stage("video"))
+        if target=="export":
+            height=row["options"].get("height",1080)
+            def review_inputs(deps):
+                return {"images":deps["image"],"videos":deps["video"]}
+            def review(deps,cancel):
+                expected=fingerprint(review_inputs(deps))
+                if row.get("approved_media")!=expected:
+                    raise Blocked("Review the generated media before final assembly")
+                return {"approval":expected}
+            result.append(Stage("review",review_inputs,review,
+                lambda output:isinstance(output,dict) and output.get("approval")==row.get("approved_media")))
+            def export(deps,cancel):
+                path=pipeline.export(pid,config(pid),height)
+                return {"id":path.parent.name,"sha256":digest(path),
+                        "versions":{r["scene"]:r["version"] for r in deps["video"]["scenes"]}}
+            def verify_export(output):
+                if not isinstance(output,dict): return False
+                try:
+                    path=project.project(pid)/"exports"/identifier(output["id"])
+                    manifest=json.loads((path/"complete.json").read_text())
+                    return (manifest["file"]=="music_video.mp4" and manifest["height"]==height
+                        and manifest["versions"]==output["versions"]
+                        and manifest["master"]==project.read(pid)["assets"]["master"]
+                        and manifest["timeline"]==fingerprint(project.read(pid)["scenes"])
+                        and digest(path/"music_video.mp4")==manifest["sha256"]==output["sha256"])
+                except (OSError,ValueError,KeyError,TypeError): return False
+            result.append(Stage("export",lambda deps:{"review":deps["review"],"video":deps["video"],"height":height},
+                export,verify_export))
         return result
 
     def launch_run(pid,row):
@@ -807,7 +835,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             state.update(run=rid,stage=updated.get("stage"))
         target=row["options"]["target"]
         stages=validation_stages(pid) if target=="validate" else preparation_stages(pid,row)
-        if target in ("image","video"): stages+=media_stages(pid,row)
+        if target in ("image","video","export"): stages+=media_stages(pid,row)
         result=launch(pid,"unified",lambda:runs.execute(pid,rid,stages,
             run_anchor(pid,target),queue.cancel_event,notify),run_id=rid)
         return {**result,"run":rid}
@@ -819,15 +847,19 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             target=data.get("target")
             if target=="validate" and data=={"target":"validate"}:
                 options={"target":"validate"}
-            elif target in ("storyboard","image","video") and not set(data)-{"target","model","consent","send_audio","send_references"}:
+            elif target in ("storyboard","image","video","export") and not set(data)-{"target","model","consent","send_audio","send_references","height"}:
                 options={"target":target,"model":data.get("model",DEFAULT_MODEL)}
+                if target=="export":
+                    height=data.get("height",1080)
+                    if type(height) is not int or height not in (720,1080,2160): raise ValueError("Invalid export resolution")
+                    options["height"]=height
                 if not isinstance(options["model"],str) or not re.fullmatch(r"gemini-[a-zA-Z0-9.-]{1,80}",options["model"]): raise ValueError("Invalid Gemini model")
                 for name in ("consent","send_audio","send_references"):
                     value=data.get(name,False)
                     if type(value) is not bool: raise ValueError("Invalid consent option: "+name)
                     options[name]=value
                 if not options["consent"] and (options["send_audio"] or options["send_references"]): raise ValueError("Media transmission requires Gemini consent")
-            else: raise ValueError("Supported development targets: validate, storyboard, image, video")
+            else: raise ValueError("Supported development targets: validate, storyboard, image, video, export")
             row=runs.create(pid,options,run_anchor(pid,target))
             return launch_run(pid,row)
 
@@ -855,6 +887,13 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                     candidates.append({"id":checkpoint["checkpoint"],"type":"checkpoint","preview":recovered["preview"]})
         return candidates
 
+    @app.get("/api/projects/{pid}/runs/{rid}/review")
+    def run_review(pid:str,rid:str):
+        row=runs.read(pid,rid)
+        if row["status"]!="blocked" or row["stage"]!="review": raise Conflict("Run is not awaiting media review")
+        media={"images":row["stages"]["image"]["output"],"videos":row["stages"]["video"]["output"]}
+        return {"media":media,"approval":fingerprint(media)}
+
     @app.post("/api/projects/{pid}/runs/{rid}/resume")
     def resume_run(pid:str,rid:str,data:dict=None):
         with lock:
@@ -862,7 +901,13 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             row=runs.read(pid,rid)
             if row["anchor"]!=run_anchor(pid,row["options"]["target"]): raise Conflict("Production inputs changed; start a new run")
             data=data or {}
-            if set(data)-{"recovery"}: raise ValueError("Unknown resume options")
+            if set(data)-{"recovery","approved_media"}: raise ValueError("Unknown resume options")
+            if "approved_media" in data:
+                if row["status"]!="blocked" or row["stage"]!="review": raise Conflict("Run is not awaiting media review")
+                expected=fingerprint({"images":row["stages"]["image"]["output"],"videos":row["stages"]["video"]["output"]})
+                if data["approved_media"]!=expected: raise Conflict("Media approval does not match reviewed results")
+                row["approved_media"]=expected
+                runs.save(row)
             if "recovery" in data:
                 if row["status"]!="blocked" or row["stage"]!="storyboard": raise Conflict("Run is not awaiting storyboard review")
                 choice=identifier(data["recovery"])
