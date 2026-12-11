@@ -1,4 +1,5 @@
 """Persistent project editing and verified local asset staging."""
+import json
 import shutil
 import uuid
 import os
@@ -86,6 +87,21 @@ class Project(Store):
             if r is not None:
                 clips[sid]=self.result_path(pid,r)
                 versions[sid]=r["version"]
+        if len(versions)!=len(data["scenes"]): raise ValueError("Missing compatible video clips")
+        expected={"height":height,"versions":versions,"master":data["assets"]["master"],"timeline":fingerprint(data["scenes"])}
+        for manifest in sorted((self.project(pid)/"exports").glob("*/complete.json")):
+            if cancel is not None and cancel.is_set():
+                from .queue import Cancelled
+                raise Cancelled()
+            try:
+                saved=json.loads(manifest.read_text())
+                if any(saved.get(k)!=v for k,v in expected.items()): continue
+                if saved["file"]!="music_video.mp4": continue
+                path=manifest.parent/saved["file"]
+                if digest(path)==saved["sha256"]: 
+                    log("Reusing verified final export")
+                    return path
+            except (OSError,ValueError,TypeError,KeyError): continue
         dest=self.project(pid)/"exports"/uuid.uuid4().hex
         dest.mkdir(parents=True)
         out=dest/"music_video.mp4"
