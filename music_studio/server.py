@@ -19,6 +19,7 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline, require_scene_prompt
 from .orchestrator import Runs, Stage, Blocked
+from .production_media import prepare_media, verify_media
 from .preparation import prepare_timeline, verify_timeline, prepare_storyboard, prepare_production, missing_direction, storyboard_identity, exact_drafts, preserves_authored, prepare_vocals, verify_vocals
 from .store import fingerprint
 from fastapi.responses import StreamingResponse
@@ -785,12 +786,28 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                 lambda output:verify_vocals(project,pid,output))
         ]
 
+    def media_stages(pid,row):
+        target=row["options"]["target"]
+        def stage(kind):
+            def inputs(deps):
+                return {"storyboard":deps["storyboard"]["storyboard"],"config":fingerprint(config(pid)),
+                        "keyframes":deps.get("image") if kind=="video" else None,
+                        "vocals":deps.get("vocals") if kind=="video" else None,
+                        "selections":project.read(pid)["selections"]}
+            return Stage(kind,inputs,
+                lambda _,cancel:prepare_media(pipeline,pid,kind,config(pid),cancel,comfy.log),
+                lambda output:verify_media(pipeline,pid,kind,config(pid),output))
+        result=[stage("image")]
+        if target=="video": result.append(stage("video"))
+        return result
+
     def launch_run(pid,row):
         rid=row["id"]
         def notify(updated):
             state.update(run=rid,stage=updated.get("stage"))
         target=row["options"]["target"]
         stages=validation_stages(pid) if target=="validate" else preparation_stages(pid,row)
+        if target in ("image","video"): stages+=media_stages(pid,row)
         result=launch(pid,"unified",lambda:runs.execute(pid,rid,stages,
             run_anchor(pid,target),queue.cancel_event,notify),run_id=rid)
         return {**result,"run":rid}
@@ -802,7 +819,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             target=data.get("target")
             if target=="validate" and data=={"target":"validate"}:
                 options={"target":"validate"}
-            elif target=="storyboard" and not set(data)-{"target","model","consent","send_audio","send_references"}:
+            elif target in ("storyboard","image","video") and not set(data)-{"target","model","consent","send_audio","send_references"}:
                 options={"target":target,"model":data.get("model",DEFAULT_MODEL)}
                 if not isinstance(options["model"],str) or not re.fullmatch(r"gemini-[a-zA-Z0-9.-]{1,80}",options["model"]): raise ValueError("Invalid Gemini model")
                 for name in ("consent","send_audio","send_references"):
@@ -810,7 +827,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                     if type(value) is not bool: raise ValueError("Invalid consent option: "+name)
                     options[name]=value
                 if not options["consent"] and (options["send_audio"] or options["send_references"]): raise ValueError("Media transmission requires Gemini consent")
-            else: raise ValueError("Supported development targets: validate, storyboard")
+            else: raise ValueError("Supported development targets: validate, storyboard, image, video")
             row=runs.create(pid,options,run_anchor(pid,target))
             return launch_run(pid,row)
 
