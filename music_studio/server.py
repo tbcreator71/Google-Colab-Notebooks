@@ -19,6 +19,7 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline, require_scene_prompt
 from .orchestrator import Runs, Stage, Blocked
+from .preparation import prepare_timeline, verify_timeline, prepare_storyboard, missing_direction, storyboard_identity
 from .store import fingerprint
 from fastapi.responses import StreamingResponse
 import asyncio
@@ -717,12 +718,15 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
     def comfy_progress():
         return {"lines":comfy_log_tail()[-12:]}
 
-    def run_anchor(pid):
+    def run_anchor(pid,target='validate'):
         current=project.read(pid)
-        return {"master":current["assets"].get("master"),"artist":current.get("artist"),
+        anchor={"master":current["assets"].get("master"),"artist":current.get("artist"),
                 "production_revision":current.get("production_revision"),
                 "direction":current.get("visual_direction"),
-                "scenes":fingerprint(current["scenes"]),"config":fingerprint(config(pid))}
+                "config":fingerprint(config(pid))}
+        if target=="validate": anchor["scenes"]=fingerprint(current["scenes"])
+        else: anchor["assets"]=current["assets"]
+        return anchor
 
     def validation_stages(pid):
         # U1 exposes a real, read-only validation target. Later milestones add
@@ -744,20 +748,53 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             return isinstance(output,dict) and output.get("anchor")==fingerprint(run_anchor(pid))
         return [Stage("validate",inputs,execute,verify)]
 
+    def preparation_stages(pid,row):
+        options=row["options"]
+        def generate(ids):
+            if not options.get("consent"): raise Blocked("Authorize Gemini planning to complete the storyboard")
+            if not gemini_key: raise Blocked("Configure GEMINI_API_KEY in Colab Secrets")
+            return generate_gemini(director,pid,gemini_key,model=options["model"],selected=ids,
+                consent=True,send_audio=options["send_audio"],send_references=options["send_references"],
+                cancel=queue.cancel_event,log=comfy.log)
+        def storyboard(_,cancel):
+            return prepare_storyboard(project,director,pid,cancel,generate)
+        def verify_storyboard(output):
+            return isinstance(output,dict) and output.get("storyboard")==storyboard_identity(project,pid) and not missing_direction(project,pid)
+        return [
+            Stage("timeline",lambda _:project.read(pid)["assets"].get("master"),
+                  lambda _,cancel:prepare_timeline(project,director,pid,cancel),
+                  lambda output:verify_timeline(project,pid,output)),
+            Stage("storyboard",lambda deps:{"timeline":deps["timeline"],"anchor":run_anchor(pid,"storyboard"),"options":options},
+                  storyboard,verify_storyboard),
+        ]+validation_stages(pid)
+
     def launch_run(pid,row):
         rid=row["id"]
         def notify(updated):
             state.update(run=rid,stage=updated.get("stage"))
-        result=launch(pid,"unified",lambda:runs.execute(pid,rid,validation_stages(pid),
-            run_anchor(pid),queue.cancel_event,notify),run_id=rid)
+        target=row["options"]["target"]
+        stages=validation_stages(pid) if target=="validate" else preparation_stages(pid,row)
+        result=launch(pid,"unified",lambda:runs.execute(pid,rid,stages,
+            run_anchor(pid,target),queue.cancel_event,notify),run_id=rid)
         return {**result,"run":rid}
 
     @app.post("/api/projects/{pid}/runs")
     def start_run(pid:str,data:dict):
         with lock:
             ensure_idle()
-            if data!={"target":"validate"}: raise ValueError("Only validation runs are enabled in this development milestone")
-            row=runs.create(pid,{"target":"validate"},run_anchor(pid))
+            target=data.get("target")
+            if target=="validate" and data=={"target":"validate"}:
+                options={"target":"validate"}
+            elif target=="storyboard" and not set(data)-{"target","model","consent","send_audio","send_references"}:
+                options={"target":target,"model":data.get("model",DEFAULT_MODEL)}
+                if not isinstance(options["model"],str) or not re.fullmatch(r"gemini-[a-zA-Z0-9.-]{1,80}",options["model"]): raise ValueError("Invalid Gemini model")
+                for name in ("consent","send_audio","send_references"):
+                    value=data.get(name,False)
+                    if type(value) is not bool: raise ValueError("Invalid consent option: "+name)
+                    options[name]=value
+                if not options["consent"] and (options["send_audio"] or options["send_references"]): raise ValueError("Media transmission requires Gemini consent")
+            else: raise ValueError("Supported development targets: validate, storyboard")
+            row=runs.create(pid,options,run_anchor(pid,target))
             return launch_run(pid,row)
 
     @app.get("/api/projects/{pid}/runs")
@@ -773,7 +810,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         with lock:
             ensure_idle()
             row=runs.read(pid,rid)
-            if row["anchor"]!=run_anchor(pid): raise Conflict("Production inputs changed; start a new run")
+            if row["anchor"]!=run_anchor(pid,row["options"]["target"]): raise Conflict("Production inputs changed; start a new run")
             return launch_run(pid,row)
 
     @app.post("/api/projects/{pid}/runs/{rid}/cancel")
