@@ -1,6 +1,7 @@
 """Production preparation services shared by unified runs and manual tools."""
 from .store import fingerprint, validate_timeline
-from .media import master_frames
+from .media import master_frames, probe
+from .audio_tools import separate
 from .queue import Cancelled
 from .orchestrator import Blocked
 from .pipeline import require_scene_prompt
@@ -129,3 +130,34 @@ def prepare_storyboard(project,director,pid,cancel,generate=None,recovery=None):
     remaining=missing_direction(project,pid)
     if remaining: raise Blocked("Storyboard still has incomplete direction: "+", ".join(row["scene"] for row in remaining))
     return {"storyboard":storyboard_identity(project,pid),"source":"generated","draft":result["cache_key"]}
+
+def vocal_requirement(project,pid):
+    return any(s["mode"]=="singing" for s in project.read(pid)["scenes"])
+
+def vocal_identity(project,pid):
+    data=project.read(pid)
+    if not vocal_requirement(project,pid): return {"required":False}
+    if "vocals" not in data["assets"]: return None
+    master=project.asset_path(pid,"master")
+    vocals=project.asset_path(pid,"vocals")
+    difference=probe(vocals,"a")-probe(master,"a")
+    if abs(difference)>0.04:
+        raise Blocked(f"Existing vocal stem differs from master by {difference:+.3f}s. Supply an aligned stem or explicitly authorize replacement.")
+    return {"required":True,"master":data["assets"]["master"],"vocals":data["assets"]["vocals"]}
+
+def prepare_vocals(project,pid,work,cancel,log=print):
+    """Extract only when a validated storyboard needs singing. Never replace supplied vocals."""
+    check_cancel(cancel)
+    identity=vocal_identity(project,pid)
+    if identity is not None: return identity
+    log("Preparing isolated vocals for singing scenes")
+    separate(project,pid,work,cancel,log,force=False)
+    check_cancel(cancel)
+    identity=vocal_identity(project,pid)
+    if identity is None: raise RuntimeError("Vocal preparation did not produce an aligned stem")
+    return identity
+
+def verify_vocals(project,pid,output):
+    try:
+        return output is not None and output==vocal_identity(project,pid)
+    except (OSError,ValueError,Blocked): return False
