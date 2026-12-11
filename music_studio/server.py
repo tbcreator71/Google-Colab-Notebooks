@@ -19,7 +19,7 @@ from .workflows import Workflows
 from .store import identifier, atomic_json, digest
 from .pipeline import Pipeline, require_scene_prompt
 from .orchestrator import Runs, Stage, Blocked
-from .preparation import prepare_timeline, verify_timeline, prepare_storyboard, prepare_production, missing_direction, storyboard_identity, exact_drafts, preserves_authored
+from .preparation import prepare_timeline, verify_timeline, prepare_storyboard, prepare_production, missing_direction, storyboard_identity, exact_drafts, preserves_authored, prepare_vocals, verify_vocals
 from .store import fingerprint
 from fastapi.responses import StreamingResponse
 import asyncio
@@ -726,7 +726,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                 "config":fingerprint(config(pid))}
         if target=="validate": anchor["scenes"]=fingerprint(current["scenes"])
         else:
-            anchor["assets"]=current["assets"]
+            anchor["assets"]={k:v for k,v in current["assets"].items() if k!="vocals"}
             # The production stage may create its own immutable bible revision.
             anchor.pop("production_revision")
         return anchor
@@ -778,7 +778,12 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
                   lambda _,cancel:prepare_production(project,pid,cancel,propose),verify_production),
             Stage("storyboard",lambda deps:{"timeline":deps["timeline"],"production":deps["production"],"anchor":run_anchor(pid,"storyboard"),"options":options,"recovery":row.get("recovery")},
                   storyboard,verify_storyboard),
-        ]+validation_stages(pid)
+        ]+validation_stages(pid)+[
+            Stage("vocals",lambda deps:{"storyboard":deps["storyboard"]["storyboard"],
+                "master":project.read(pid)["assets"].get("master")},
+                lambda _,cancel:prepare_vocals(project,pid,work,cancel,comfy.log),
+                lambda output:verify_vocals(project,pid,output))
+        ]
 
     def launch_run(pid,row):
         rid=row["id"]
@@ -823,7 +828,7 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
         if row["status"]!="blocked" or row["stage"]!="storyboard": return []
         missing=missing_direction(project,pid)
         candidates=[]
-        for draft in exact_drafts(project,director,pid,queue.cancel_event):
+        for draft in exact_drafts(project,director,pid,threading.Event()):
             if preserves_authored(project,pid,draft["plan"],missing):
                 candidates.append({"id":draft["cache_key"],"type":"draft","preview":director.preview(pid,draft["plan"])})
         if project.read(pid).get("production_revision"):
