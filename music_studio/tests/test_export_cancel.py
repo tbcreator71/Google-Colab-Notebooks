@@ -45,6 +45,6 @@ class CancellationTests(unittest.TestCase):
             with patch.object(project,"asset_path",return_value=root/"master.wav"), patch("music_studio.project.assemble",side_effect=Cancelled):
                 with self.assertRaises(Cancelled):
                     project.export(pid,{},root,cancel=cancel)
-            self.assertEqual(list((project.project(pid)/"exports").iterdir()),[])
+            self.assertEqual(list((project.project(pid)/"exports").glob("*")),[])
 
 if __name__=="__main__": unittest.main()
