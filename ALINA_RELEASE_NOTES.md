@@ -61,3 +61,6 @@ Resolve reference-count variants directly from the selected verified bundled bas
 
 ## v0.7.7 — Release-pinned startup
 Preserve stale enrollment diagnostics after reference replacement. Prior correction passed CPU CI (run 48106216222). Pin notebook source checkout to the exact backend release commit, verify checkout SHA and authenticated /api/build before exposing a tunnel, and import fresh code in a subprocess for bootstrap/readiness. Existing model files and project data are unchanged.
+
+## v0.7.8 — Prevent reference-only keyframes
+The supplied result manifests revealed missing scene-specific visual prompts. Reject empty/reference-only legacy prompts before GPU work. Display storyboard readiness, expose offline recovery beside keyframe generation, and require explicit review/apply. Existing media remains immutable; corrected prompts produce new result fingerprints. Reference-only regression passed CPU CI in run 48841610899 before release packaging. Actual Drive checkpoint recovery and GPU composition remain unverified.
