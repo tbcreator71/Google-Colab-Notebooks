@@ -10,6 +10,12 @@ from .director import effective_prompt
 from .identity_policy import resolve as resolve_identity
 from .prompt_compiler import resolve_production
 
+def require_scene_prompt(scene,kind):
+    if scene.get("shot"): return
+    prompt=effective_prompt(scene,kind)
+    if not isinstance(prompt,str) or not prompt.strip() or prompt.strip().startswith("Reference images in order:"):
+        raise ValueError(f"{scene['id']}: missing {kind} scene direction. Recover and apply the storyboard in section 4D before generating. Reference images alone are not a scene prompt.")
+
 class Pipeline:
     def __init__(self,project,workflows,queue,work):
         self.project=project
@@ -20,6 +26,7 @@ class Pipeline:
     def plan(self,pid,scene,kind,config,tmp):
         if self.queue.lock.locked() and self.queue.cancel_event.is_set(): raise Cancelled()
         if kind=="video" and scene["mode"] not in ("singing","cinematic"): raise ValueError("Classify scene "+scene["id"]+" first")
+        require_scene_prompt(scene,kind)
         mode="flux" if kind=="image" else {"singing":"a2v","cinematic":"i2v"}[scene["mode"]]
         if mode not in config: raise ValueError("Missing registered workflow: "+mode)
         version=config[mode]
