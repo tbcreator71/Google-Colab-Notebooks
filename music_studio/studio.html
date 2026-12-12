@@ -40,7 +40,7 @@ function noteError(t){const text=String(t).slice(0,1000);if(browserErrors.at(-1)
 const msg=t=>{$("message").textContent=t;if(t)noteError(t)};
 window.addEventListener("error",e=>noteError("Browser error: "+e.message));
 window.addEventListener("unhandledrejection",e=>noteError("Unhandled browser rejection: "+String(e.reason)));
-async function api(path,body,method){let opt={method:method||(body===undefined?"GET":"POST")};if(body instanceof FormData)opt.body=body;else if(body!==undefined){opt.headers={"Content-Type":"application/json"};opt.body=JSON.stringify(body)}let r;try{r=await fetch(path,opt)}catch(e){const error=opt.method+" "+path+" network failure";noteError(error);throw Error(error)}if(!r.ok){const error=opt.method+" "+path+" HTTP "+r.status+" "+(await r.text()).slice(0,600);noteError(error);throw Error(error)}return r.json()}
+async function api(path,body,method){let opt={method:method||(body===undefined?"GET":"POST"),signal:AbortSignal.timeout(body instanceof FormData?300000:30000)};if(body instanceof FormData)opt.body=body;else if(body!==undefined){opt.headers={"Content-Type":"application/json"};opt.body=JSON.stringify(body)}let r;try{r=await fetch(path,opt)}catch(e){const error=opt.method+" "+path+" network failure";noteError(error);throw Error(error)}if(!r.ok){const error=opt.method+" "+path+" HTTP "+r.status+" "+(await r.text()).slice(0,600);noteError(error);throw Error(error)}return r.json()}
 function base(){if(!pid)throw Error("Open a project first");return "/api/projects/"+encodeURIComponent(pid)}
 function action(id,fn){$(id).onclick=async()=>{try{msg("");await fn()}catch(e){msg(e.message)}}}
 function option(value,text){let o=document.createElement("option");o.value=value;o.textContent=text;return o}
@@ -524,7 +524,7 @@ action("segment",async()=>{await api(base()+"/timeline",{seconds:Number($("secon
 action("save",async()=>{await api(base()+"/timeline",{scenes:data.scenes});directorSavedScenes=JSON.stringify(data.scenes);resetDirectorPreview();msg("Timeline saved")});
 action("register",async()=>{let r=await api("/api/workflows",JSON.parse($("workflow").value));msg("Registered: "+r.version)});
 action("saveConfig",async()=>{await api(base()+"/config",JSON.parse($("config").value));msg("Configuration saved")});
-function missingSceneDirection(s,kind){return !s.shot&&!(s[kind==="image"?"image_prompt":"video_prompt"]||s.prompt||"").trim()}
+function missingSceneDirection(s,kind){const prompt=(s[kind==="image"?"image_prompt":"video_prompt"]||s.prompt||"").trim();return !s.shot&&(!prompt||prompt.startsWith("Reference images in order:"))}
 function updateStoryboardReadiness(){
  const missing=data.scenes.filter(s=>missingSceneDirection(s,"image"));
  $("storyboardReadiness").textContent=missing.length?missing.length+" of "+data.scenes.length+" scenes have no visual direction. Recover and apply a storyboard in 4D before generating these scenes.":data.scenes.length+" scenes have visual direction.";
@@ -553,25 +553,36 @@ action("copy",copyDiagnostics);action("copyDiagnosticsTop",copyDiagnostics);
 action("downloadDiagnostics",async()=>{const url=URL.createObjectURL(new Blob([await diagnostics()],{type:"text/plain"}));const a=document.createElement("a");a.href=url;a.download="alina-diagnostics.txt";a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)});
 
 // Unified simple controller: one run, one request in flight, reconnect without starting another.
-let simpleRun=null,simplePending=false,simpleEpoch=0,simpleStream=null,simpleTimer=null,simpleReviewKey="",simpleApproval=null,simpleRecovery=null;
+let simpleRun=null,simplePending=false,simpleEpoch=0,simpleStream=null,simpleTimer=null,simpleReviewKey="",simpleApproval=null,simpleRecovery=null,simpleHeartbeat=null,simpleLastEvent=0;
 const stageLabels={timeline:"Timeline",production:"Production",storyboard:"Storyboard",validate:"Validation",vocals:"Vocals",image:"Keyframes",video:"Video clips",review:"Review",export:"Final assembly"};
 for(const el of document.querySelectorAll("main > details")){
  const title=el.querySelector("summary")?.textContent||"";
- if(!/^[123]\\./.test(title))el.classList.add("advanced-only");
+ if(!/^[123]\./.test(title))el.classList.add("advanced-only");
 }
 document.querySelector(".fold-tools").classList.add("advanced-only");
 function setMode(advanced){document.body.classList.toggle("simple",!advanced);$("modeToggle").textContent=advanced?"Simple mode":"Advanced mode";$("modeToggle").setAttribute("aria-pressed",String(advanced));localStorage.setItem("alina-mode",advanced?"advanced":"simple")}
 setMode(localStorage.getItem("alina-mode")==="advanced");
+ $("simpleConcept").addEventListener("input",()=>{$("brief-concept").value=$("simpleConcept").value});
+ $("brief-concept").addEventListener("input",()=>{$("simpleConcept").value=$("brief-concept").value});
+ $("simpleConsent").addEventListener("change",()=>{$("geminiConsent").checked=$("simpleConsent").checked});
+ $("geminiConsent").addEventListener("change",()=>{$("simpleConsent").checked=$("geminiConsent").checked});
+ $("simpleHeight").addEventListener("change",()=>{$("height").value=$("simpleHeight").value});
+ $("height").addEventListener("change",()=>{$("simpleHeight").value=$("height").value});
 $("modeToggle").onclick=()=>setMode(document.body.classList.contains("simple"));
 function simplePath(){return base()+"/runs/"+encodeURIComponent(simpleRun.id)}
 function activeRun(r){return r&&["pending","running"].includes(r.status)}
-function closeSimpleStream(){if(simpleStream)simpleStream.close();simpleStream=null;clearTimeout(simpleTimer)}
+function closeSimpleStream(){if(simpleStream)simpleStream.close();simpleStream=null;clearTimeout(simpleTimer);clearInterval(simpleHeartbeat)}
 function drawSimple(){
  const r=simpleRun,active=activeRun(r),review=r?.status==="blocked"&&r.stage==="review",recover=r?.status==="blocked"&&r.stage==="storyboard"&&!!$("simpleRecoveryChoice");
  $("simpleRun").disabled=!pid||simplePending||active||(review&&!simpleApproval)||(recover&&!simpleRecovery);
  $("simpleRun").textContent=active?"Generating…":review?"Review & finish":recover?"Apply selected storyboard & resume":r&&r.status!=="complete"?"Resume":"Generate Music Video";
  $("simpleCancel").hidden=!active;$("simpleCancel").disabled=simplePending;
- $("simpleConcept").disabled=active||simplePending;$("simpleConsent").disabled=active||simplePending;
+ $("simpleConcept").disabled=active||simplePending;$("simpleConsent").disabled=active||simplePending;$("simpleHeight").disabled=active||simplePending;
+ for(const id of ["open","create","upload","attachArtist","uploadArtist","separate","save","saveBrief","saveProduction","saveConfig","images","videos","export","generateStoryboard","regenerateStoryboard","directorApply","directorRestore","segment","applyModes","proposeProduction","register"]){
+ const el=$(id);if(!el)continue;
+ if(active||simplePending){if(el.dataset.runDisabled===undefined){el.dataset.runDisabled=String(el.disabled);el.disabled=true}}
+ else if(el.dataset.runDisabled!==undefined){el.disabled=el.dataset.runDisabled==="true";delete el.dataset.runDisabled}
+ }
  $("simpleStatus").textContent=simplePending?"Submitting request…":r?[r.status,stageLabels[r.stage],r.error].filter(Boolean).join(" · "):"Ready";
  for(const [name,label] of Object.entries(stageLabels)){
  let li=$("simple-stage-"+name);if(!li){li=document.createElement("li");li.id="simple-stage-"+name;$("simpleStages").append(li)}
@@ -583,6 +594,7 @@ function drawSimple(){
 }
 async function receiveSimple(row,epoch){
  if(epoch!==simpleEpoch||row.project!==pid||simpleRun&&row.id!==simpleRun.id)return;
+ if(simpleRun?.revision!==undefined&&row.revision<simpleRun.revision)return;
  simpleRun=row;drawSimple();
  if(!activeRun(row)){closeSimpleStream();if(row.status==="blocked"&&row.stage==="review"&&simpleReviewKey!==row.id+":"+row.revision){
  simpleReviewKey=row.id+":"+row.revision;const review=await api(simplePath()+"/review");if(epoch!==simpleEpoch)return;
@@ -609,20 +621,25 @@ async function receiveSimple(row,epoch){
  }drawSimple();
  }}
 }
-function followSimple(){closeSimpleStream();const epoch=simpleEpoch,path=simplePath();let source=new EventSource(path+"/events");simpleStream=source;
- source.addEventListener("state",e=>{receiveSimple(JSON.parse(e.data),epoch).catch(err=>msg(err.message))});
- source.onerror=()=>{source.close();if(epoch!==simpleEpoch||!activeRun(simpleRun))return;
- const tick=async()=>{if(epoch!==simpleEpoch)return;try{await receiveSimple(await api(path),epoch)}catch(e){$("simpleStatus").textContent="Reconnecting: "+e.message}if(epoch===simpleEpoch&&activeRun(simpleRun))simpleTimer=setTimeout(tick,1500)};simpleTimer=setTimeout(tick,500)};
+function followSimple(){
+ closeSimpleStream();const epoch=simpleEpoch,path=simplePath();let source=new EventSource(path+"/events");simpleStream=source;simpleLastEvent=Date.now();let fallback=false,delay=1500;
+ const usePolling=()=>{if(fallback||epoch!==simpleEpoch||!activeRun(simpleRun))return;fallback=true;source.close();clearInterval(simpleHeartbeat);
+ const tick=async()=>{if(epoch!==simpleEpoch)return;try{await receiveSimple(await api(path),epoch);delay=1500}catch(e){delay=Math.min(delay*2,10000);$("simpleStatus").textContent="Reconnecting: "+e.message}if(epoch===simpleEpoch&&activeRun(simpleRun))simpleTimer=setTimeout(tick,delay)};simpleTimer=setTimeout(tick,200)};
+ source.addEventListener("state",e=>{simpleLastEvent=Date.now();try{receiveSimple(JSON.parse(e.data),epoch).catch(err=>msg(err.message))}catch(err){usePolling()}});
+ source.onerror=usePolling;
+ // A buffered tunnel can leave EventSource open without delivering state.
+ simpleHeartbeat=setInterval(()=>{if(Date.now()-simpleLastEvent>5000)usePolling()},1000);
 }
 async function loadSimple(){const epoch=++simpleEpoch;closeSimpleStream();simpleRun=null;simpleApproval=null;simpleRecovery=null;simpleReviewKey="";$("simpleReview").replaceChildren();$("simpleVideo").hidden=true;$("simpleDownload").hidden=true;
  $("simpleProject").textContent=data?.name||"Project";$("simpleConcept").value=$("brief-concept").value;const rows=await api(base()+"/runs");if(epoch!==simpleEpoch)return;
- const recent=rows.find(r=>r.options.target==="export");if(recent){await receiveSimple(recent,epoch);if(activeRun(recent))followSimple()}else drawSimple();
+ const recent=rows.find(r=>r.options.target==="export");if(recent){$("simpleConsent").checked=recent.options.consent===true;$("simpleHeight").value=String(recent.options.height||1080);await receiveSimple(recent,epoch);if(activeRun(recent))followSimple()}else drawSimple();
 }
 $("simpleRun").onclick=async()=>{if(simplePending||activeRun(simpleRun))return;simplePending=true;drawSimple();try{
- let path=base();let response;
+ let path=base(),epoch=simpleEpoch,projectId=pid;let response;
  if(simpleRun&&simpleRun.status!=="complete"){response=await api(simplePath()+"/resume",simpleApproval?{approved_media:simpleApproval}:simpleRecovery?{recovery:simpleRecovery}:{})}
- else{const brief=readBrief();brief.concept=$("simpleConcept").value;await api(path+"/creative-brief",brief);
+ else{const brief=readBrief();brief.concept=$("simpleConcept").value;if(JSON.stringify(brief)!==directorSavedBrief){await api(path+"/creative-brief",brief);$("brief-concept").value=brief.concept;directorSavedBrief=JSON.stringify(brief)}
  response=await api(path+"/runs",{target:"export",model:$("geminiModel").value||"gemini-3.5-flash-lite",consent:$("simpleConsent").checked,send_audio:$("geminiAudio").checked,send_references:$("geminiRefs").checked,height:Number($("simpleHeight").value)});}
+ if(epoch!==simpleEpoch||projectId!==pid)return;
  simpleRun={id:response.run,project:pid,status:"running",stages:{}};simpleApproval=null;simpleRecovery=null;$("simpleReview").replaceChildren();followSimple();
  }catch(e){msg(e.message)}finally{simplePending=false;drawSimple()}};
 $("simpleCancel").onclick=async()=>{try{await api(simplePath()+"/cancel",{})}catch(e){msg(e.message)}};
