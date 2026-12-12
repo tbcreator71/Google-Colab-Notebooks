@@ -901,7 +901,15 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             row=runs.read(pid,rid)
             if row["anchor"]!=run_anchor(pid,row["options"]["target"]): raise Conflict("Production inputs changed; start a new run")
             data=data or {}
-            if set(data)-{"recovery","approved_media"}: raise ValueError("Unknown resume options")
+            if set(data)-{"recovery","approved_media","authorize_gemini"}: raise ValueError("Unknown resume options")
+            if len(data)>1: raise ValueError("Resolve one review or consent request at a time")
+            if "authorize_gemini" in data:
+                if data["authorize_gemini"] is not True: raise ValueError("Explicit consent required")
+                if row["status"]!="blocked" or row["stage"] not in ("production","storyboard") or row["options"].get("consent"): raise Conflict("Run is not awaiting Gemini consent")
+                # Explicit expansion of text-only authorization; media scope and model remain pinned.
+                row["options"]["consent"]=True
+                row.setdefault("authorization_history",[]).append({"scope":"text","at":time.time()})
+                runs.save(row)
             if "approved_media" in data:
                 if row["status"]!="blocked" or row["stage"]!="review": raise Conflict("Run is not awaiting media review")
                 expected=fingerprint({"images":row["stages"]["image"]["output"],"videos":row["stages"]["video"]["output"]})
