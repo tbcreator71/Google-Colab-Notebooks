@@ -433,7 +433,27 @@ action("previewConditioning",async()=>{
  const rows=await api(base()+"/identity/conditioning");
  $("conditioningStatus").textContent=rows.map(r=>r.scene+" · "+(r.error||[r.framing,r.expectation,r.status,(r.references||[]).map(x=>x.role+" ("+x.kind+")").join(", ")].join(" · "))).join("\n");
 });
-async function load(id){if(!id)throw Error("Choose a project");pid=id;localStorage.setItem("alina-project",pid);data=await api(base());$("config").value=JSON.stringify(await api(base()+"/config"),null,2);render();await loadDirector();await loadProduction();historySignature="";await exportsList();await loadWaves();await checkIdentity();await refreshHistory();await loadSimple()}
+let advancedLoadedProject=null;
+async function loadAdvanced(){
+ const current=pid;if(!current||advancedLoadedProject===current)return;
+ await loadDirector();if(current!==pid)return;
+ await loadProduction();if(current!==pid)return;
+ historySignature="";await exportsList();await checkIdentity();await refreshHistory();
+ if(current===pid)advancedLoadedProject=current;
+}
+async function load(id){
+ if(!id)throw Error("Choose a project");
+ closeSimpleStream();++simpleEpoch;pid=id;advancedLoadedProject=null;
+ localStorage.setItem("alina-project",pid);
+ const current=id;const [project,config]=await Promise.all([api(base()),api(base()+"/config")]);if(current!==pid)return;
+ data=project;$("config").value=JSON.stringify(config,null,2);render();
+ if(directorProject!==current){$("geminiConsent").checked=false;$("geminiAudio").checked=false;$("geminiRefs").checked=false;$("simpleConsent").checked=false}
+ for(const k of Object.keys(briefKeys))$("brief-"+k).value=data.visual_direction?.[k]||"";
+ directorSavedScenes=JSON.stringify(data.scenes);directorSavedBrief=JSON.stringify(readBrief());
+ await loadSimple();
+ if(!document.body.classList.contains("simple"))await loadAdvanced();
+ await loadWaves();
+}
 async function loadWaves(){
  const current=pid;
  for(const role of ["master","vocals"]){
@@ -568,7 +588,7 @@ setMode(localStorage.getItem("alina-mode")==="advanced");
  $("geminiConsent").addEventListener("change",()=>{$("simpleConsent").checked=$("geminiConsent").checked});
  $("simpleHeight").addEventListener("change",()=>{$("height").value=$("simpleHeight").value});
  $("height").addEventListener("change",()=>{$("simpleHeight").value=$("height").value});
-$("modeToggle").onclick=()=>setMode(document.body.classList.contains("simple"));
+$("modeToggle").onclick=async()=>{const advanced=document.body.classList.contains("simple");setMode(advanced);if(advanced)try{await loadAdvanced()}catch(e){msg(e.message)}};
 function simplePath(){return base()+"/runs/"+encodeURIComponent(simpleRun.id)}
 function activeRun(r){return r&&["pending","running"].includes(r.status)}
 function closeSimpleStream(){if(simpleStream)simpleStream.close();simpleStream=null;clearTimeout(simpleTimer);clearInterval(simpleHeartbeat)}
@@ -631,12 +651,12 @@ function followSimple(){
  simpleHeartbeat=setInterval(()=>{if(Date.now()-simpleLastEvent>5000)usePolling()},1000);
 }
 async function loadSimple(){const epoch=++simpleEpoch;closeSimpleStream();simpleRun=null;simpleApproval=null;simpleRecovery=null;simpleReviewKey="";$("simpleReview").replaceChildren();$("simpleVideo").hidden=true;$("simpleDownload").hidden=true;
- $("simpleProject").textContent=data?.name||"Project";$("simpleConcept").value=$("brief-concept").value;const rows=await api(base()+"/runs");if(epoch!==simpleEpoch)return;
+ $("simpleProject").textContent=(data?.name||"Project")+" · "+(data?.assets?.master?"Song ready":"Upload master song in section 3")+" · "+(data?.artist?.name||"No artist assigned");$("simpleConcept").value=$("brief-concept").value;const rows=await api(base()+"/runs");if(epoch!==simpleEpoch)return;
  const recent=rows.find(r=>r.options.target==="export");if(recent){$("simpleConsent").checked=recent.options.consent===true;$("simpleHeight").value=String(recent.options.height||1080);await receiveSimple(recent,epoch);if(activeRun(recent))followSimple()}else drawSimple();
 }
 $("simpleRun").onclick=async()=>{if(simplePending||activeRun(simpleRun))return;simplePending=true;drawSimple();try{
  let path=base(),epoch=simpleEpoch,projectId=pid;let response;
- if(simpleRun&&simpleRun.status!=="complete"){response=await api(simplePath()+"/resume",simpleApproval?{approved_media:simpleApproval}:simpleRecovery?{recovery:simpleRecovery}:{})}
+ if(simpleRun&&simpleRun.status!=="complete"){response=await api(simplePath()+"/resume",simpleApproval?{approved_media:simpleApproval}:simpleRecovery?{recovery:simpleRecovery}:simpleRun.status==="blocked"&&["production","storyboard"].includes(simpleRun.stage)&&!simpleRun.options?.consent&&$("simpleConsent").checked?{authorize_gemini:true}:{})}
  else{const brief=readBrief();brief.concept=$("simpleConcept").value;if(JSON.stringify(brief)!==directorSavedBrief){await api(path+"/creative-brief",brief);$("brief-concept").value=brief.concept;directorSavedBrief=JSON.stringify(brief)}
  response=await api(path+"/runs",{target:"export",model:$("geminiModel").value||"gemini-3.5-flash-lite",consent:$("simpleConsent").checked,send_audio:$("geminiAudio").checked,send_references:$("geminiRefs").checked,height:Number($("simpleHeight").value)});}
  if(epoch!==simpleEpoch||projectId!==pid)return;
@@ -645,8 +665,8 @@ $("simpleRun").onclick=async()=>{if(simplePending||activeRun(simpleRun))return;s
 $("simpleCancel").onclick=async()=>{try{await api(simplePath()+"/cancel",{})}catch(e){msg(e.message)}};
 let nextHardware=0;
 async function updateHardware(){if(Date.now()<nextHardware)return;nextHardware=Date.now()+30000;try{const d=await api("/api/telemetry"),gib=n=>n==null?"unknown":(n/1073741824).toFixed(1)+" GiB";$("hardware").textContent=[...d.gpus.map(g=>g.name+" · VRAM "+g.used_mib+"/"+g.total_mib+" MiB · GPU "+g.utilization+"% · "+g.temperature+"°C"),"RAM available "+gib(d.ram_available)+" / "+gib(d.ram_total),"SSD free "+gib(d.disk_free)+" / "+gib(d.disk_total)].join(" | ")}catch(e){$("hardware").textContent="Telemetry unavailable"}}
-async function poll(){void updateHardware();try{let s=await api("/api/operation");$("status").textContent=s.status+" "+(s.kind||"")+" "+(s.error||"");$("logs").textContent=s.logs.join("\n");await updateDirectorOperation(s);if(s.status==="running"&&["image","video"].includes(s.kind)){try{const p=await api("/api/comfy-progress");$("comfyProgress").textContent=p.lines.join("\n")}catch(e){$("comfyProgress").textContent=e.message}}if(pid){let q=await Promise.all(["image","video"].map(k=>api(base()+"/queue/"+k)));let text=q.map((v,i)=>["Images","Videos"][i]+": "+v.items.map(x=>x.scene+" "+x.status+(x.error?" ("+x.error+")":"")).join(" | ")).join("\n");if(text!==lastQueue){$("queue").textContent=text;lastQueue=text}if(activeRun(simpleRun)&&s.run===simpleRun.id){const kind=s.stage;if(kind==="image"||kind==="video"){const items=q[kind==="image"?0:1].items;const done=items.filter(i=>i.status==="complete").length;$("simpleStatus").textContent=stageLabels[kind]+" · "+done+"/"+items.length+" complete";}}
-if(!document.body.classList.contains("simple"))await refreshHistory();
+async function poll(){void updateHardware();try{let s=await api("/api/operation");$("status").textContent=s.status+" "+(s.kind||"")+" "+(s.error||"");$("logs").textContent=s.logs.join("\n");await updateDirectorOperation(s);if(s.status==="running"&&(["image","video"].includes(s.kind)||s.kind==="unified"&&["image","video"].includes(s.stage))){try{const p=await api("/api/comfy-progress");$("comfyProgress").textContent=p.lines.join("\n")}catch(e){$("comfyProgress").textContent=e.message}}if(pid){let q=await Promise.all(["image","video"].map(k=>api(base()+"/queue/"+k)));let text=q.map((v,i)=>["Images","Videos"][i]+": "+v.items.map(x=>x.scene+" "+x.status+(x.error?" ("+x.error+")":"")).join(" | ")).join("\n");if(text!==lastQueue){$("queue").textContent=text;lastQueue=text}if(activeRun(simpleRun)&&s.run===simpleRun.id){const kind=s.stage;if(kind==="image"||kind==="video"){const items=q[kind==="image"?0:1].items;const done=items.filter(i=>i.status==="complete").length;$("simpleStatus").textContent=stageLabels[kind]+" · "+done+"/"+items.length+" complete";}}
+if(!document.body.classList.contains("simple")&&advancedLoadedProject===pid)await refreshHistory();
 if(s.project===pid&&s.kind==="vocals"&&s.status==="complete"){let latest=await api(base());let key=latest.assets.vocals?.sha256;if(key&&key!==data.assets.vocals?.sha256){data.assets=latest.assets;await loadWaves();msg("Vocals ready")}}
 if(s.project===pid&&s.export&&s.export!==lastExport){lastExport=s.export;await exportsList();$("exports").value=s.export;showExport(s.export)}}}catch(e){msg(e.message)}finally{setTimeout(poll,2500)}}
 (async()=>{try{await Promise.all([projects(),loadArtists()]);let saved=localStorage.getItem("alina-project");if(saved&&Array.from($("projects").options).some(o=>o.value===saved)){$("projects").value=saved;await load(saved)}}catch(e){msg(e.message)}poll()})();
