@@ -328,6 +328,66 @@ class DirectorTests(unittest.TestCase):
             generate.assert_not_called()
         self.assertEqual(self.get(self.base)["scenes"],self.original)
 
+    def test_unified_export_requires_exact_review(self):
+        from music_studio.pipeline import Pipeline
+        from music_studio.store import digest
+        from unittest.mock import patch
+        self.post(self.base+"/director/import-apply",self.plan())
+        def jobs(pipe,pid,kind,config,tmp,selected=None):
+            return [{"scene":s["id"],"inputs":{"seed":s["seed"],"kind":kind}}
+                    for s in pipe.project.read(pid)["scenes"] if selected is None or s["id"] in selected]
+        generated=[]
+        def generate(pipe,pid,kind,config,selected=None,force=False):
+            generated.append(kind)
+            source=self.root/("mock.png" if kind=="image" else "mock.mp4")
+            source.write_bytes(kind.encode())
+            return pipe.queue.run(pid,kind,jobs(pipe,pid,kind,config,None,selected),
+                                  lambda job,cancel:source,force,reset_cancel=False)
+        def export(pipe,pid,config,height):
+            from music_studio.store import atomic_json,fingerprint
+            project=pipe.project
+            data=project.read(pid)
+            folder=project.project(pid)/"exports"/"mock-export"
+            folder.mkdir(parents=True,exist_ok=True)
+            out=folder/"music_video.mp4";out.write_bytes(b"mock final")
+            versions={j["scene"]:project.effective(pid,j["scene"],"video",j["inputs"])["version"]
+                      for j in jobs(pipe,pid,"video",config,None)}
+            atomic_json(folder/"complete.json",{"file":out.name,"sha256":digest(out),"height":height,
+                "versions":versions,"master":data["assets"]["master"],"timeline":fingerprint(data["scenes"])})
+            return out
+        with patch.object(Pipeline,"jobs",jobs),patch.object(Pipeline,"generate",generate),patch.object(Pipeline,"export",export) as assemble:
+            started=self.post(self.base+"/runs",{"target":"export"})
+            path=self.base+"/runs/"+started["run"]
+            row=self.wait_run(path)
+            self.assertEqual((row["status"],row["stage"]),("blocked","review"),str(row))
+            self.assertEqual(generated,["image","video"])
+            review=self.get(path+"/review")
+            self.assertEqual(len(review["media"]["videos"]["scenes"]),2)
+            self.post(path+"/resume",{"approved_media":"wrong"},409)
+            self.post(path+"/resume",{})
+            self.assertEqual(self.wait_run(path)["stage"],"review")
+            self.post(path+"/resume",{"approved_media":review["approval"]})
+            row=self.wait_run(path)
+            self.assertEqual(row["status"],"complete",str(row))
+            self.assertEqual(row["stages"]["export"]["output"]["id"],"mock-export")
+            self.assertEqual(generated,["image","video"])
+
+    def test_unified_consent_expansion_preserves_scope(self):
+        from music_studio.orchestrator import Blocked
+        with patch("music_studio.server.propose_production",side_effect=Blocked("Test provider blocked")) as propose:
+            started=self.post(self.base+"/runs",{"target":"storyboard"})
+            path=self.base+"/runs/"+started["run"]
+            self.assertEqual(self.wait_run(path)["stage"],"production")
+            propose.assert_not_called()
+            self.post(path+"/resume",{"authorize_gemini":False},400)
+            self.post(path+"/resume",{"authorize_gemini":True})
+            row=self.wait_run(path)
+            self.assertTrue(row["options"]["consent"])
+            self.assertFalse(row["options"]["send_audio"])
+            self.assertFalse(row["options"]["send_references"])
+            self.assertEqual(len(row["authorization_history"]),1)
+            propose.assert_called_once()
+
     def test_unified_vocal_preparation_skip_and_alignment(self):
         from music_studio.preparation import prepare_vocals
         from music_studio.project import Project
