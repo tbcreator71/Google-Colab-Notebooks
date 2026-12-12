@@ -900,6 +900,22 @@ def create_app(root,work,comfy_root,password,gemini_key=None):
             ensure_idle()
             row=runs.read(pid,rid)
             if row["anchor"]!=run_anchor(pid,row["options"]["target"]): raise Conflict("Production inputs changed; start a new run")
+            # Completed creative stages pin the authored state, while a stage
+            # interrupted before publishing may reconcile its own saved work.
+            stages=row["stages"]
+            def completed(name):
+                entry=stages.get(name,{})
+                return entry.get("output") if entry.get("status")=="complete" else None
+            storyboard=completed("storyboard")
+            production=completed("production")
+            current=project.read(pid)
+            if storyboard and storyboard["storyboard"]!=storyboard_identity(project,pid):
+                raise Conflict("Storyboard changed; start a new run to use edited scenes")
+            if production and production["revision"]!=current.get("production_revision"):
+                raise Conflict("Production cast changed; start a new run")
+            vocals=completed("vocals")
+            if vocals and vocals.get("required") and vocals.get("vocals")!=current["assets"].get("vocals"):
+                raise Conflict("Vocal source changed; start a new run")
             data=data or {}
             if set(data)-{"recovery","approved_media","authorize_gemini"}: raise ValueError("Unknown resume options")
             if len(data)>1: raise ValueError("Resolve one review or consent request at a time")
